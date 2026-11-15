@@ -118,7 +118,10 @@ MOMENTUM_STOP_PCT = 0.03        # hard stop order at Alpaca, this far from the e
                                 # result by -0.1%/yr at 3% (1% to 3% are all within 0.3%/yr of no stop), so the
                                 # distance is set by the loss it caps, not by the return. The backtest checks
                                 # 1-minute closes; the real order also triggers on a spike inside a minute
-ORB_TOP = 20                    # stocks in play per day, by relative opening volume
+MAX_SLIPPAGE_BPS = 1.5          # the daily summary warns when the last 20 day-trading orders filled this much worse
+                                # than the price they were decided at, on average. The backtest assumes ~0.1 bps
+                                # a side; at 1.5 its +10%/yr is about +5%, at ~2.7 nothing is left
+ORB_TOP = 20                 # stocks in play per day, by relative opening volume
 ORB_SIDES = ("long", "short")   # long if the 9:30 bar closed up (buy stop above its high), short if down
 ORB_STOP_ATR = 0.10             # protective stop distance in 14-day daily ATRs (the paper's)
 ORB_RISK_PCT = 0.0025           # equity risked per trade at the stop, before the position cap

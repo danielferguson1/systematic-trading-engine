@@ -30,6 +30,12 @@ def main():
     print(f"Paper account, last {args.period} (win rate uses only trades logged by the bot):")
     metrics.print_summary(metrics.summarize(equity, pnls))
 
+    slips = metrics.slippage(db.priced_orders(), db.fills())
+    print("\nFill price against the price each order was decided at, all logged orders (positive = cost).\n"
+          "The day-trading backtest assumes ~0.1 bps a side; +10%/yr becomes +7.5% at 1 bps, +3% at 2, 0 at ~2.7:")
+    print("  " + metrics.slippage_line("day trading", [b for note, b in slips if "momentum" in note]))
+    print("  " + metrics.slippage_line("swing      ", [b for note, b in slips if note.startswith("swing")]))
+
 
 if __name__ == "__main__":
     main()

@@ -36,8 +36,8 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | 3 | HIGH | Execution | Alpaca SDK calls have no HTTP timeout (`alpaca/common/rest.py` passes none to `requests`). A stalled connection blocks the single-threaded loop forever: no decisions, no close-out, no alert. No retry on connection errors either (the SDK retries only 429/504). | **fixed, iteration 3** |
 | 4 | HIGH | Risk | No cap on gross exposure or check of buying power. Swing (up to 100%) plus momentum (100%) is 2x by design; nothing enforces even that, and an order size is never sanity-checked against equity before it is sent. | **fixed, iteration 4** |
 | 5 | HIGH | Execution | Entry orders use random `client_order_id`s. A submit that times out after Alpaca accepted it can be sent twice within the retry window; nothing at the broker rejects the duplicate. Also (found in iteration 3): the SDK re-sends POSTs on a 504 reply, and bracket, crypto and stop orders carried no id at all. | **fixed, iteration 5** |
-| 6 | HIGH | Observability | No heartbeat: if the process dies or hangs, nothing tells the operator (Telegram only reports a clean stop). No log file, console output only. The fill websocket can die silently. | open |
-| 7 | MEDIUM | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. Replay in iteration 2: break-even is ~2.7 bps a side; each extra 1 bps costs ~4.5%/yr. Raised to **HIGH**. | open |
+| 6 | HIGH | Observability | No heartbeat: if the process dies or hangs, nothing tells the operator (Telegram only reports a clean stop). No log file, console output only. The fill websocket can die silently. | **fixed, iterations 6-7** |
+| 7 | MEDIUM | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. Replay in iteration 2: break-even is ~2.7 bps a side; each extra 1 bps costs ~4.5%/yr. Raised to **HIGH**. | **fixed in code, iteration 7** (needs live orders to produce a number) |
 | 8 | MEDIUM | Quality | No CI, no lint or type-check config; 73 mypy errors and broad `except Exception` blocks unreviewed. | open |
 | 9 | MEDIUM | Strategy | Momentum on QQQ was picked after the same rules faded on SPY and lost on IWM (selection bias, stated in the README). Out-of-sample record 2.5 years. Swing and momentum were backtested "together" but the live paper record is one week. Not fixable in code: needs a paper track record and a staged capital plan with stop conditions. | open |
 | 10 | LOW | Ops | Windows-only (`msvcrt`), runs on a desktop inside OneDrive (SQLite file is cloud-synced; sleep kills the bot). | open |
@@ -203,7 +203,7 @@ Low, not changed: once swing is fully invested, an equity drop of about 5% while
 the 2.1x cap refuse a swing buy. The 3% daily kill fires first. Reviewer's untested cases still open: a momentum
 retry driven through the duplicate path end to end; swing at 1x plus momentum near the cap.
 
-### Iteration 6 (2026-11-15): heartbeat, log file, stream watchdog. Shortcoming 6 fixed in code. NOT YET REVIEWED.
+### Iteration 6 (2026-11-15): heartbeat, log file, stream watchdog. Shortcoming 6 fixed.
 
 What changed (`bot.py`, `config.py`, `.gitignore`):
 - `heartbeat()`: after each loop pass that worked, pings `HEARTBEAT_URL` from `.env` (a dead-man check such as
@@ -215,45 +215,58 @@ What changed (`bot.py`, `config.py`, `.gitignore`):
 
 Verified: 185 tests pass (5 new in `MainLoop`). Lint clean. Type gate 16 (was 23: `state` is now annotated).
 
-Still to do for this iteration: independent review; README section "Heartbeat" (the startup message refers to
-it and it does not exist yet); `HEARTBEAT_URL` is not set in `.env`, so the heartbeat is off until the owner
-creates a check and adds the URL.
+Independent review (ECC `code-reviewer`), fixed in the iteration 7 commit: 1 high, 4 medium.
+- High: the stream watchdog could not see the failure it was written for. The SDK reconnects inside the thread,
+  so the thread never dies while fills go missing. Fixed at the root: `reconcile_fills()` compares Alpaca's
+  closed orders of the last day with `trades.db` on every pass and adds what is missing.
+- Medium: secrets quoted in exception text (the Alpha Vantage key in a URL) could reach `bot.log` and Telegram.
+  `scrub()` now blanks every `.env` secret out of every alert and log line.
+- Medium: an error that came and went was alerted on every return. Now at most every 30 minutes.
+- Medium: the SDK's own warnings did not reach `bot.log`. They do now.
+- Medium: a test that proved nothing about the real stream. Replaced by the reconciliation tests.
+- Low, fixed: heartbeat timeout and redirects; a stream restart that fails no longer holds up trading.
+- Low, not changed: `bot.log` sits in the OneDrive folder, where a sync lock can block log rotation (logging
+  swallows the error; trading is not affected).
+
+Owner action: `HEARTBEAT_URL` is not set in `.env`. Until it is, a dead bot is silent (README, "Heartbeat").
 
 Re-score: **CONDITIONAL**. Open: 7 (slippage measurement, high), 8 (CI), 9 (track record), 10, 11.
 
-## Loop status: stopped early at a usage limit, exit criteria NOT met
+### Iteration 7 (2026-11-15): live slippage measured against the backtest. Shortcoming 7 fixed in code.
 
-Done and committed: iterations 1-6. Not done: review of iteration 6, README heartbeat section, iteration 7
-(slippage report), iteration 8 (CI, lint config, remaining 16 type errors), a read-only smoke test against the
-Alpaca paper API (nothing in this audit has run against the real API), the final investment memo.
-Resume from the prompt below, after the two leftovers of iteration 6.
+What changed (`metrics.py`, `db.py`, `bot.py`, `report.py`, `config.py`, `README.md`):
+- `metrics.slippage(orders, fills)`: per filled order, quantity-weighted fill price against the price the bot
+  decided at, in bps, positive = cost. `db.priced_orders()` supplies the momentum and swing orders that have a
+  decision price.
+- `report.py` prints it for day trading and swing next to the backtest's sensitivity.
+- The daily summary carries the average of the last 20 day-trading orders and warns above `MAX_SLIPPAGE_BPS`
+  (1.5 bps a side; the backtest assumes ~0.1 and has no edge left at ~2.7).
+- `reconcile_fills()` (above) keeps the fills this depends on complete.
+
+Checked against the real paper log (`trades.db`, read-only): partial-fill events carry per-event quantities
+(14 + 1 = 15 shares; 4 + 0.3881 + 5 = 9.3881), so the quantity-weighted average is right. The log holds one
+day-trading entry (about -6 bps, in the bot's favour) and one swing buy (about +2 bps): two orders, no evidence.
+
+Verified: 196 tests pass (11 new since iteration 6). Lint clean. Type gate 16.
+
+Known limit: close-outs (15:50, kill switch) are market orders with no decision price and are not in the figure.
+They are about half of the day-trading sides. The entry and rule-exit sides are measured.
+
+Re-score: **CONDITIONAL**. Every critical and high item is closed in code and covered by tests. Left: CI and type
+errors (8, medium), deployment (10, low), security leftovers (11, low), and the one thing code cannot supply: a
+track record (9). Nothing in this audit has yet run against the real Alpaca API.
 
 ## Next self-generated prompt
 
-**Iteration 7: measure live slippage against the backtest (shortcoming 7, high).**
+**Iteration 8: CI, lint and type configuration, zero type errors; security leftovers (shortcomings 8 and 11).**
 
-The momentum backtest assumes about 0.1 bps of cost per side and breaks even at about 2.7 bps (iteration 2). Each
-order row in `trades.db` has the decision price (`orders.limit_price`) and each fill has the real price, joined by
-`order_id`. Add `metrics.slippage(orders, fills)`: per order, signed bps of fill VWAP against the decision price
-(positive = worse than decided), split by momentum and swing; print it in `report.py`, add the day's average to
-the daily summary, and alert when the running 20-trade momentum average is above `MAX_SLIPPAGE_BPS` (1.5).
-`flatten()` logs neither an order id nor a price, so close-out fills cannot be matched yet: log both.
-Tests: buy and sell signs, partial fills averaged by quantity, orders with no fill ignored, the alert threshold.
+1. `pyproject.toml`: ruff (rules F, E9, B, S110, S113) and mypy (`union-attr` off for the SDK's `Model | dict`
+   returns, missing imports ignored) so the gate is one command each, the same locally and in CI.
+2. Fix the 16 remaining mypy errors properly (annotations, a real bug if one hides there), not with ignores.
+3. GitHub Actions workflow: on push and pull request, install `requirements.txt`, run `python -m unittest`,
+   `ruff check`, `mypy`. Windows runner (the bot imports `msvcrt`).
+4. `ALPACA_PAPER` in `.env` is read by nothing. Make it honest: the bot refuses to start if it is set to anything
+   but a true value, saying that live trading is not supported by this code.
+5. Then run one read-only pass against the Alpaca paper API with the market closed (clock, account, kill switch,
+   fill reconciliation: nothing that places an order) and record what the real API returned.
 
-**Previous prompt (iteration 6), kept for its two leftovers:**
-
-**Iteration 6: heartbeat, log file and stream watchdog (shortcoming 6).**
-
-If the process dies, hangs or loses the network, nobody is told: Telegram only reports a clean stop, console
-output is lost, and the fill websocket thread can die silently (fills then stop being logged). The kill switches
-and the close-out only work while the bot runs, so "is it running?" must be answerable from outside.
-
-1. Dead-man heartbeat: after every loop pass that completed without error, ping `HEARTBEAT_URL` from `.env` (a
-   healthchecks.io-style URL; the service alerts when pings stop). Optional; without it the bot says so at
-   startup. A failed ping never disturbs trading.
-2. Log file: everything the bot prints and every alert also goes to a rotating `bot.log` with timestamps.
-3. Stream watchdog: each pass, if the fill-stream thread is dead, alert once and restart it.
-4. Repeat the alert for an error that persists (today it is sent once and then silent for as long as it lasts).
-5. Tests: heartbeat sent after a clean pass and not after a failed one; ping failure swallowed; no URL means no
-   request; dead stream thread restarted and alerted; persistent error re-alerted after the interval; token-like
-   URL parts never printed.

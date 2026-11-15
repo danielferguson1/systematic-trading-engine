@@ -57,6 +57,23 @@ def fills(since: str = ""):
                             (since,)).fetchall()
 
 
+def filled_by_order(since: str) -> dict:
+    """{order_id: (quantity, quantity x price)} of the fills logged since `since`."""
+    with closing(_connect()) as conn:
+        return {oid: (q, v) for oid, q, v in conn.execute(
+            "SELECT order_id, SUM(qty), SUM(qty * price) FROM fills WHERE ts >= ? GROUP BY order_id", (since,))}
+
+
+def priced_orders(since: str = ""):
+    """Momentum and swing orders sent at a known decision price: (order_id, side, decision price, note), oldest
+    first. For metrics.slippage()."""
+    with closing(_connect()) as conn:
+        return conn.execute(
+            "SELECT order_id, side, limit_price, note FROM orders WHERE ts >= ? AND order_id IS NOT NULL "
+            "AND limit_price IS NOT NULL AND (note LIKE '%momentum%' OR note LIKE 'swing:%') ORDER BY ts",
+            (since,)).fetchall()
+
+
 def count_since(table: str, since: str, column: str, like: str) -> int:
     """Rows in table logged since `since` whose column matches the SQL LIKE pattern."""
     with closing(_connect()) as conn:

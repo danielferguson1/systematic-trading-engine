@@ -55,7 +55,27 @@ import orb
 import strategy
 import swing
 
+SECRETS = ("ALPACA_API_KEY", "ALPACA_SECRET_KEY", "TELEGRAM_BOT_TOKEN", "ALPHAVANTAGE_API_KEY", "HEARTBEAT_URL")
+
+
+def scrub(text: str) -> str:
+    """Blank out the .env secrets wherever they turn up in a message: an exception text that quotes the URL it
+    called carries the key or token inside it, and messages go to bot.log and Telegram."""
+    for name in SECRETS:
+        value = os.getenv(name)
+        if value and len(value) >= 8:   # shorter than any real key: not worth mangling ordinary words for
+            text = text.replace(value, "***")
+    return text
+
+
+class _Scrub(logging.Filter):
+    def filter(self, record):
+        record.msg, record.args = scrub(record.getMessage()), None
+        return True
+
+
 log = logging.getLogger("bot")   # main() sends it to the console and bot.log; under test it has no handlers
+log.addFilter(_Scrub())
 
 load_dotenv()
 API_KEY, SECRET_KEY = os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY")
@@ -139,6 +159,7 @@ def et_day_start(now) -> str:
 
 def notify(msg: str):
     """Print, and send to Telegram if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set."""
+    msg = scrub(msg)
     log.info(msg)
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not (token and chat_id):
@@ -1469,6 +1490,13 @@ def maybe_send_daily_summary(now):
                          f"(unrealized ${float(p.unrealized_pl):+,.2f})")
     if llm_in_use():
         lines.append(f"Qwen vetoes: {vetoes}" + (" | News check is DOWN" if state["news_down"] else ""))
+    # the number the day-trading edge depends on: how much worse the last 20 orders filled than they were decided
+    slips = [bps for note, bps in metrics.slippage(db.priced_orders(), db.fills()) if "momentum" in note][-20:]
+    if slips:
+        over = sum(slips) / len(slips) > config.MAX_SLIPPAGE_BPS
+        lines.append(metrics.slippage_line("Day-trading slippage", slips) + (
+            f". [!] ABOVE {config.MAX_SLIPPAGE_BPS:g} bps: the backtest assumes ~0.1 and has no edge left at ~2.7. "
+            f"Run report.py before trading on." if over else ""))
     state["summary_day"] = today
     notify("\n".join(lines))
 
@@ -1560,6 +1588,7 @@ def setup_logging():
     log.setLevel(logging.INFO)
     log.handlers = [logging.StreamHandler(sys.stdout), file]
     log.propagate = False
+    logging.getLogger("alpaca").addHandler(file)   # the SDK's own warnings: the fill stream reconnecting, say
 
 
 def start_stream():
@@ -1579,21 +1608,46 @@ def heartbeat():
     if not url:
         return
     try:
-        requests.get(url, timeout=10)
+        requests.get(url, timeout=(5, 10), allow_redirects=False)
     except requests.RequestException as e:
         log.info(f"   (heartbeat failed: {type(e).__name__})")  # str(e) would print the URL, which is the secret
 
 
 def report_loop_error(err: Exception):
-    """Alert a main-loop error when it is new, then every ERROR_REALERT_MIN for as long as it lasts (not every
-    minute, and not just once). The traceback goes to the log, once."""
+    """Alert a main-loop error when it is new, and again at most every ERROR_REALERT_MIN while it lasts or keeps
+    coming back (a good pass in between doesn't make it new again). The traceback goes to the log, once."""
     msg = f"[!] {type(err).__name__}: {err}"
     new = msg != state["last_error"]
     if new or time.monotonic() - state["last_error_at"] >= config.ERROR_REALERT_MIN * 60:
         if new:
             log.info("".join(traceback.format_exception(err)).rstrip())
-        notify(msg + (" (retrying every 60s)" if new else " (still failing; retrying every 60s)"))
+        notify(msg + (" (retrying every 60s)" if new else " (again; retrying every 60s)"))
         state["last_error"], state["last_error_at"] = msg, time.monotonic()
+
+
+def reconcile_fills(now):
+    """The fill stream reconnects by itself and says nothing while it is down, so fills can be missing from
+    trades.db with the stream thread looking alive. Each pass: for every order Alpaca closed in the last day, what
+    it says was filled beyond what trades.db holds is logged, at the price that makes the order's average right.
+    Orders filled in the last 2 minutes are left to the stream."""
+    orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500,
+                                                        after=now - timedelta(days=1)))
+    logged = db.filled_by_order((now - timedelta(days=2)).astimezone(timezone.utc).isoformat())
+    added = 0
+    for o in orders:
+        filled = float(o.filled_qty or 0)
+        if filled <= 0 or o.filled_at is None or now - o.filled_at < timedelta(minutes=2):
+            continue
+        have_qty, have_value = logged.get(str(o.id), (0.0, 0.0))
+        missing = filled - have_qty
+        if missing > 1e-9:
+            db.log("fills", symbol=key(o.symbol), side=getattr(o.side, "value", o.side), qty=missing,
+                   price=(filled * float(o.filled_avg_price) - have_value) / missing, order_id=str(o.id),
+                   event="reconciled", client_id=o.client_order_id or "")
+            added += 1
+    if added:
+        notify(f"[!] {added} fill(s) were missing from trades.db (the fill stream was down or the bot was off); "
+               f"added from Alpaca's order records.")
 
 
 def main():
@@ -1615,12 +1669,14 @@ def main():
         try:
             if key_pressed():
                 break
-            if not thread.is_alive():
-                notify("[!] The fill stream stopped; restarting it. Fills in between are missing from trades.db "
-                       "(Alpaca has them).")
-                stream, thread = start_stream()
+            if not thread.is_alive():   # rare: the SDK reconnects inside the thread. reconcile_fills() covers gaps
+                notify("[!] The fill stream thread died; restarting it.")
+                try:
+                    stream, thread = start_stream()
+                except Exception as e:   # fills are a log, not a trading input: never hold the loop up for them
+                    notify(f"[!] The fill stream could not be restarted ({type(e).__name__}: {e}).")
             loop_once()
-            state["last_error"] = None
+            reconcile_fills(datetime.now(timezone.utc))
             heartbeat()
             if sleep_with_key_listener(seconds_until_next_bar()):
                 break

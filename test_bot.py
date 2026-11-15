@@ -31,6 +31,7 @@ class BotTestCase(unittest.TestCase):
                          scan_day=None, scanned=[], symbol_errors={})
         self.client.get_account.return_value = NS(equity="100000", last_equity="100000")
         self.client.get_all_positions.return_value = []
+        bot.db.priced_orders.return_value = []
         bot.db.last_activity.return_value = None
         bot.db.entry_risk.return_value = None
         bot.db.risk_today.return_value = (0.0, 0)
@@ -94,8 +95,29 @@ class DailySummary(BotTestCase):
                          "Best: $+150.00 | Worst: $-50.00", "Qwen vetoes: 1",
                          "Holding 0.01 BTCUSD overnight (P&L $+12.50)"):
             self.assertIn(expected, msg)
-        since = bot.db.fills.call_args.args[0]
+        since = bot.db.fills.call_args_list[0].args[0]
         self.assertTrue(since.startswith("2026-11-06T05:00:00"))  # ET midnight in UTC
+        self.assertNotIn("slippage", msg)                         # no day-trading orders logged: no line
+
+    def summary_with(self, fill_prices):
+        """The summary when the last day-trading buys were decided at $500.00 and filled at fill_prices."""
+        bot.state.update(flatten_day=CLOSE_OUT.date(), flatten_time=CLOSE_OUT)
+        ids = [f"o{i}" for i in range(len(fill_prices))]
+        bot.db.priced_orders.return_value = [(i, "buy", 500.0, "entry: momentum long") for i in ids]
+        bot.db.fills.return_value = [("QQQ", "buy", 10, p, i) for i, p in zip(ids, fill_prices, strict=True)]
+        bot.db.count_since.return_value = 0
+        bot.maybe_send_daily_summary(CLOSE_OUT + timedelta(minutes=2))
+        return self.notes[-1]
+
+    def test_reports_day_trading_slippage_over_the_last_20_orders(self):
+        msg = self.summary_with([510.0] * 5 + [500.05] * 20)      # the 5 old, bad fills are outside the window
+        self.assertIn("Day-trading slippage: +1.0 bps a side on average over 20 orders (worst +1.0)", msg)
+        self.assertNotIn("ABOVE", msg)
+
+    def test_warns_when_slippage_eats_the_edge(self):
+        msg = self.summary_with([500.10] * 20)                    # 2 bps a side
+        self.assertIn("+2.0 bps a side", msg)
+        self.assertIn("[!] ABOVE 1.5 bps", msg)
 
 
 class OllamaAlert(BotTestCase):
@@ -457,6 +479,13 @@ class SendOrder(BotTestCase):
             with self.assertRaisesRegex(RuntimeError, r"swg-20261106-SPY-buy was already sent \(.*not sending 10 "):
                 bot.send_order(req)
 
+    def test_a_crypto_retry_matches_alpacas_spelling_of_the_symbol(self):
+        self.client.submit_order.side_effect = DUPLICATE
+        self.client.get_order_by_client_id.return_value = there = NS(
+            id="o-1", status=OrderStatus.NEW, symbol="BTCUSD", side="buy", qty="0.01")   # strings, as from raw JSON
+        self.assertIs(bot.send_order(NS(symbol="BTC/USD", side=OrderSide.BUY, qty=0.01, client_order_id="bot-1")),
+                      there)
+
     def test_any_other_refusal_is_raised(self):
         refused = APIError('{"code": 40310000, "message": "insufficient buying power"}',
                            http_error=NS(response=NS(status_code=403)))
@@ -536,7 +565,7 @@ class MainLoop(BotTestCase):
         threads += [threads[-1]] * len(passes)
         env = {"HEARTBEAT_URL": url} if url else {}
         with mock.patch.object(bot, "loop_once", side_effect=passes), \
-                mock.patch.object(bot, "setup_logging"), \
+                mock.patch.object(bot, "setup_logging"), mock.patch.object(bot, "reconcile_fills"), \
                 mock.patch.object(bot, "start_stream", side_effect=[(mock.Mock(), t) for t in threads]) as starts, \
                 mock.patch.object(bot, "key_pressed", return_value=False), \
                 mock.patch.object(bot, "seconds_until_next_bar", return_value=300), \
@@ -554,9 +583,8 @@ class MainLoop(BotTestCase):
         naps, ping, _ = self.run_main([timeout, timeout, None])
         self.assertEqual(naps, [60, 60, 300])                                      # retry, retry, normal pace
         self.assertEqual(sum("ReadTimeout" in n for n in self.notes), 1)           # one alert for the repeated error
-        self.assertIsNone(bot.state["last_error"])
         self.assertEqual(self.notes[-1], "=== Bot stopped ===")
-        ping.assert_called_once_with(PING, timeout=10)                             # only the pass that worked
+        ping.assert_called_once_with(PING, timeout=(5, 10), allow_redirects=False)   # only the pass that worked
 
     def test_an_error_that_lasts_is_alerted_again_after_half_an_hour(self):
         err = RuntimeError("swing: SPY: no fresh price")
@@ -564,9 +592,29 @@ class MainLoop(BotTestCase):
             bot.time.monotonic.return_value = at
             bot.report_loop_error(err)
         self.assertEqual(len(self.notes), 2)
-        self.assertIn("still failing", self.notes[1])
+        self.assertIn("(again;", self.notes[1])
         bot.report_loop_error(RuntimeError("something else"))                      # a new error: at once
         self.assertEqual(len(self.notes), 3)
+
+    def test_an_error_that_comes_and_goes_is_not_alerted_on_every_return(self):
+        flaky = bot.requests.exceptions.ReadTimeout("read timed out")
+        naps, _, _ = self.run_main([flaky, None, flaky, None, flaky, None])        # good passes in between
+        self.assertEqual(naps, [60, 300, 60, 300, 60, 300])
+        self.assertEqual(sum("ReadTimeout" in n for n in self.notes), 1)
+
+    def test_a_stream_that_cannot_be_restarted_does_not_hold_up_trading(self):
+        dead = mock.Mock(**{"is_alive.return_value": False})
+        with mock.patch.object(bot, "loop_once") as once, mock.patch.object(bot, "setup_logging"), \
+                mock.patch.object(bot, "reconcile_fills"), mock.patch.object(bot, "heartbeat"), \
+                mock.patch.object(bot, "start_stream",
+                                  side_effect=[(mock.Mock(), dead), OSError("no network")]), \
+                mock.patch.object(bot, "key_pressed", return_value=False), \
+                mock.patch.object(bot, "seconds_until_next_bar", return_value=300), \
+                mock.patch.object(bot, "sleep_with_key_listener", return_value=True):
+            bot.main()
+        once.assert_called_once()
+        self.assertTrue(any("could not be restarted (OSError: no network)" in n for n in self.notes))
+
 
     def test_without_a_heartbeat_url_nothing_is_pinged_and_the_startup_says_so(self):
         _, ping, _ = self.run_main([None], url=None)
@@ -584,7 +632,7 @@ class MainLoop(BotTestCase):
     def test_a_dead_fill_stream_is_restarted_and_alerted(self):
         _, _, starts = self.run_main([None, None], alive=(False, True))
         self.assertEqual(starts.call_count, 2)                                     # at startup, then the restart
-        self.assertEqual(sum("fill stream stopped" in n for n in self.notes), 1)
+        self.assertEqual(sum("fill stream thread died" in n for n in self.notes), 1)
 
     def test_start_stream_subscribes_and_runs_on_a_daemon_thread(self):
         with mock.patch.object(bot, "TradingStream") as stream_cls, mock.patch.object(bot, "threading") as th:
@@ -593,6 +641,59 @@ class MainLoop(BotTestCase):
         th.Thread.assert_called_once_with(target=stream.run, daemon=True)
         thread.start.assert_called_once()
         self.assertTrue(stream_cls.call_args.kwargs["paper"])
+
+
+class Reconcile(BotTestCase):
+    NOW = datetime(2026, 11, 6, 16, 0, tzinfo=timezone.utc)
+
+    def order(self, oid, filled, avg, minutes_ago=10):
+        return NS(id=oid, symbol="QQQ", side=OrderSide.BUY, filled_qty=str(filled), filled_avg_price=str(avg),
+                  filled_at=self.NOW - timedelta(minutes=minutes_ago), client_order_id="mom-20261106-30-buy")
+
+    def test_fills_the_stream_missed_are_added_from_alpacas_order_records(self):
+        self.client.get_orders.return_value = [
+            self.order("whole", 100, 500.0),                    # nothing logged: the stream was down
+            self.order("part", 100, 500.0),                     # 60 of 100 logged at 499.00
+            self.order("known", 50, 499.0),                     # all there
+            self.order("fresh", 10, 500.0, minutes_ago=1),      # just filled: the stream may still deliver it
+            NS(id="none", symbol="QQQ", side=OrderSide.BUY, filled_qty="0", filled_avg_price=None, filled_at=None)]
+        bot.db.filled_by_order.return_value = {"part": (60.0, 60 * 499.0), "known": (50.0, 50 * 499.0)}
+        bot.reconcile_fills(self.NOW)
+        added = {c.kwargs["order_id"]: c.kwargs for c in bot.db.log.call_args_list if c.args == ("fills",)}
+        self.assertEqual(set(added), {"whole", "part"})
+        self.assertEqual((added["whole"]["qty"], added["whole"]["price"], added["whole"]["side"]), (100, 500.0, "buy"))
+        self.assertEqual((added["part"]["qty"], added["part"]["event"]), (40, "reconciled"))
+        self.assertAlmostEqual(added["part"]["price"], 501.5)   # 60 @ 499.00 + 40 @ 501.50 = 100 @ 500.00
+        self.assertIn("2 fill(s) were missing from trades.db", self.notes[-1])
+
+    def test_nothing_missing_is_silent(self):
+        self.client.get_orders.return_value = [self.order("known", 50, 499.0)]
+        bot.db.filled_by_order.return_value = {"known": (50.0, 50 * 499.0)}
+        bot.reconcile_fills(self.NOW)
+        self.assertEqual([c for c in bot.db.log.call_args_list if c.args == ("fills",)], [])
+        self.assertEqual(self.notes, [])
+
+
+class Secrets(unittest.TestCase):
+    ENV = {"ALPHAVANTAGE_API_KEY": "AVKEY1234567", "TELEGRAM_BOT_TOKEN": "123456:telegram-token",
+           "TELEGRAM_CHAT_ID": "42", "HEARTBEAT_URL": PING}
+
+    def test_secrets_quoted_in_an_error_reach_neither_the_log_nor_telegram(self):
+        leak = (f"[!] HTTPError: 429 for url: https://www.alphavantage.co/query?apikey=AVKEY1234567 "
+                f"then {PING} and bot123456:telegram-token")
+        with mock.patch.dict(os.environ, self.ENV), mock.patch.object(bot.requests, "post") as post, \
+                self.assertLogs("bot", "INFO") as logged:
+            bot.notify(leak)
+            bot.log.info("traceback text: apikey=AVKEY1234567")   # e.g. report_loop_error's traceback
+        sent = post.call_args.kwargs["data"]["text"]
+        for text in (sent, *logged.output):
+            for secret in ("AVKEY1234567", "telegram-token", "secret-uuid"):
+                self.assertNotIn(secret, text)
+        self.assertIn("apikey=***", sent)
+
+    def test_ordinary_words_are_left_alone(self):
+        with mock.patch.dict(os.environ, {"ALPACA_API_KEY": "test"}):   # too short to be a real key
+            self.assertEqual(bot.scrub("latest test"), "latest test")
 
 
 class EquityCurve(unittest.TestCase):

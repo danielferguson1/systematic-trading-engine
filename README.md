@@ -70,6 +70,8 @@ ALPHAVANTAGE_API_KEY=...
 # optional Telegram alerts (fills, errors, risk events, daily summary)
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=...
+# optional but strongly advised: dead-man heartbeat (see "Heartbeat" below)
+HEARTBEAT_URL=...
 ```
 
 ## Use, in this order
@@ -80,7 +82,11 @@ TELEGRAM_CHAT_ID=...
    and BTC rules. If a rule doesn't beat buy-and-hold after costs, don't trade it.
 3. `python bot.py` on paper. Press `q` to stop. It has to be running **from before 10:00 ET until 15:50 ET** on
    trading days (start it any time before 10:00).
-4. `python report.py --period 1M` to check results.
+4. `python report.py --period 1M` to check results. Its last lines are the ones that decide whether day trading
+   works live: **slippage**, how much worse orders filled than the price they were decided at. The backtest assumes
+   about 0.1 bps a side; its +10%/yr becomes +7.5% at 1 bps, +3% at 2 bps and nothing at about 2.7 bps. The daily
+   summary shows the average of the last 20 day-trading orders and warns above `MAX_SLIPPAGE_BPS` (1.5). Close-outs
+   (15:50, kill switch) are sent without a decision price and are not in the figure.
 
 ## Kill switches (the whole account, every strategy)
 
@@ -216,6 +222,23 @@ Turn sleep off from 9:30 to 16:00 ET: the day-trading decisions, the swing decis
 the bot running. If the PC sleeps through the close-out, the day-trading position is held overnight with only its
 3% hard stop at Alpaca (which a gap at the open can jump), and closed the next morning. Swing positions have no
 stop at Alpaca, and the kill switches only work while the bot runs.
+
+## Heartbeat, log file, alerts
+
+- **Heartbeat.** The bot can't report its own death. Create a check at a dead-man service (healthchecks.io has a
+  free tier): period 5 minutes, grace 10 minutes, alerts to your phone. Put its ping URL in `.env` as
+  `HEARTBEAT_URL`. The bot pings it after every loop pass that worked (every 5 minutes, also while the market is
+  closed); when the PC sleeps, the process dies, the network drops or the loop keeps failing, the pings stop and
+  the service alerts you. Treat the URL as a secret: anyone who has it can keep the check green. Without it the
+  bot warns at startup, and the kill switches and the close-out silently stop working when the bot does.
+- **Log file.** Everything the console shows also goes to `bot.log` next to `bot.py`, time-stamped, rotating at
+  5 MB (5 old files kept). Error tracebacks are only there.
+- **Alerts** (Telegram): fills, entries, kill switches, halts, errors. A loop error is alerted when it starts and
+  again at most every `ERROR_REALERT_MIN` (30) minutes while it lasts or keeps coming back. Secrets from `.env`
+  are blanked out of every message and log line.
+- **Fills.** The fill stream reconnects by itself and is silent while it is down. So on every pass the bot compares
+  Alpaca's closed orders of the last day with `trades.db` and adds the fills that are missing (it tells you when it
+  had to).
 
 ## Bitcoin (BTC/USD): off, `TRADE_CRYPTO = True`
 

@@ -304,6 +304,25 @@ class Store(unittest.TestCase):
             db.init()                          # a restart
             self.assertEqual(db.get("peak_equity"), "101000.0")
 
+    def test_priced_orders_are_the_momentum_and_swing_orders_with_a_decision_price(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(db, "DB_PATH", Path(tmp) / "t.db"):
+            db.init()
+            db.log("orders", symbol="QQQ", side="buy", qty=10, limit_price=500.0, order_id="a", ts="1",
+                   note="entry: momentum long")
+            db.log("orders", symbol="QQQ", side="sell", qty=10, limit_price=501.0, order_id="b", ts="2",
+                   note="momentum: exit")
+            db.log("orders", symbol="SPY", side="buy", qty=1, limit_price=600.0, order_id="c", ts="3",
+                   note="swing: market, target 70.0%")
+            db.log("orders", symbol="QQQ", side="close", ts="4", note="close position")          # no id, no price
+            db.log("orders", symbol="QQQ", side="sell", qty=10, stop_price=485.0, ts="5",
+                   note="momentum protective stop")                                              # not a fill price
+            db.log("orders", symbol="AAPL", side="buy", qty=5, limit_price=100.0, order_id="d", ts="6",
+                   note="entry: bracket")                                                        # another strategy
+            self.assertEqual(db.priced_orders(), [("a", "buy", 500.0, "entry: momentum long"),
+                                                  ("b", "sell", 501.0, "momentum: exit"),
+                                                  ("c", "buy", 600.0, "swing: market, target 70.0%")])
+            self.assertEqual(db.priced_orders("3"), [("c", "buy", 600.0, "swing: market, target 70.0%")])
+
 
 if __name__ == "__main__":
     unittest.main()
