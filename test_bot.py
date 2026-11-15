@@ -419,6 +419,52 @@ class Scanner(BotTestCase):
         self.assertEqual(bot.sector("MU"), "other:MU")
         self.assertEqual(bot.market_side("MU"), 0)
 
+DUPLICATE = APIError('{"code": 40010001, "message": "client_order_id must be unique"}',
+                     http_error=NS(response=NS(status_code=422)))
+
+
+class SendOrder(BotTestCase):
+    """An order must not be placed twice: by the SDK (it re-sends on a 429/504 reply) or by the bot's own retry."""
+
+    def test_every_order_gets_an_id_and_a_resend_carries_the_same_one(self):
+        req = NS(symbol="BTC/USD", client_order_id=None)
+        bot.send_order(req)
+        first = req.client_order_id
+        self.assertRegex(first, r"^bot-[0-9a-f]{32}$")
+        bot.send_order(req)                                   # what the SDK's retry loop does with the request
+        self.assertEqual(req.client_order_id, first)
+        named = NS(symbol="QQQ", client_order_id="mom-20261106-30-buy")
+        bot.send_order(named)
+        self.assertEqual(named.client_order_id, "mom-20261106-30-buy")
+
+    def test_alpacas_duplicate_refusal_is_answered_with_the_order_already_there(self):
+        self.client.submit_order.side_effect = DUPLICATE     # the first copy got through, its reply was lost
+        self.client.get_order_by_client_id.return_value = there = NS(id="o-1", status=OrderStatus.FILLED)
+        self.assertIs(bot.send_order(NS(symbol="QQQ", client_order_id="mom-20261106-30-buy")), there)
+        self.client.get_order_by_client_id.assert_called_once_with("mom-20261106-30-buy")
+        self.assertEqual(self.client.submit_order.call_count, 1)
+
+    def test_a_duplicate_of_an_order_that_died_is_not_sent_again_under_a_new_id(self):
+        self.client.submit_order.side_effect = DUPLICATE
+        self.client.get_order_by_client_id.return_value = NS(id="o-1", status=OrderStatus.CANCELED)
+        with self.assertRaisesRegex(RuntimeError, "swg-20261106-SPY-buy was already sent and ended canceled"):
+            bot.send_order(NS(symbol="SPY", client_order_id="swg-20261106-SPY-buy"))
+
+    def test_any_other_refusal_is_raised(self):
+        refused = APIError('{"code": 40310000, "message": "insufficient buying power"}',
+                           http_error=NS(response=NS(status_code=403)))
+        self.client.submit_order.side_effect = refused
+        with self.assertRaises(APIError):
+            bot.send_order(NS(symbol="QQQ", client_order_id="mom-20261106-30-buy"))
+        self.client.get_order_by_client_id.assert_not_called()
+
+    def test_protective_stops_carry_an_id_too(self):
+        bot.place_stop("BTC/USD", 0.01, 60000.0)             # crypto stop-limit: the caller names none
+        bot.place_stop("AAPL", 5, 95.0)
+        for call in self.client.submit_order.call_args_list:
+            self.assertRegex(call.args[0].client_order_id, r"^bot-[0-9a-f]{32}$")
+
+
 class Transport(unittest.TestCase):
     """The real clients (BotTestCase is not used: it swaps them for mocks)."""
 

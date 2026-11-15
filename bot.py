@@ -220,7 +220,30 @@ def submit_entry(request, price: float):
     if not gross + qty * price <= config.MAX_GROSS_EXPOSURE * equity:
         raise RuntimeError(f"entry in {sym} refused: positions ${gross:,.0f} + this order ${qty * price:,.0f} would "
                            f"exceed {config.MAX_GROSS_EXPOSURE:g}x equity ${equity:,.0f}")
-    return trading_client.submit_order(request)
+    return send_order(request)
+
+
+DEAD = {OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED}
+
+
+def send_order(request):
+    """submit_order, made safe to repeat. Every order carries a client_order_id, and Alpaca refuses a second order
+    with the same id. So a copy (the SDK re-sends on a 429 or 504 reply; the bot retries when a reply was lost)
+    can't become a second position: the refusal is answered with the order that is already there. If that order
+    ended without filling, this raises instead of quietly sending the decision again under a new id."""
+    if not getattr(request, "client_order_id", None):
+        request.client_order_id = f"bot-{uuid.uuid4().hex}"
+    try:
+        return trading_client.submit_order(request)
+    except APIError as e:
+        if e.status_code != 422 or "client_order_id" not in str(e):
+            raise
+    order = trading_client.get_order_by_client_id(request.client_order_id)
+    if order.status in DEAD:
+        raise RuntimeError(f"order {request.client_order_id} was already sent and ended "
+                           f"{getattr(order.status, 'value', order.status)}; not sending it again")
+    print(f"   order {request.client_order_id} was already at Alpaca: using it, not sending a second one")
+    return order
 
 
 # ---------- fills (event-driven via websocket) ----------
@@ -740,8 +763,8 @@ def swing_cycle(ctx):
             else:   # a sell only reduces risk: it is never held back by a kill switch
                 request = MarketOrderRequest(
                     symbol=s, qty=abs(qty), side=side, time_in_force=TimeInForce.DAY,
-                    client_order_id=f"{SWING_PREFIX}{today:%Y%m%d}-{s}-{uuid.uuid4().hex[:8]}")
-                order = submit_entry(request, live[s]) if qty > 0 else trading_client.submit_order(request)
+                    client_order_id=f"{SWING_PREFIX}{today:%Y%m%d}-{s}-{side.value}")   # one a day: a retry can't
+                order = submit_entry(request, live[s]) if qty > 0 else send_order(request)   # place it twice
         except Exception as e:
             failed.append(f"{s}: {type(e).__name__}: {e}")
             continue
@@ -800,7 +823,7 @@ def momentum_prepare(now) -> dict:
     return _mom
 
 
-def momentum_trade(sym: str, held: float, goal: int, price: float, today) -> list[str]:
+def momentum_trade(sym: str, held: float, goal: int, price: float, today, check: int) -> list[str]:
     """Market orders from `held` to `goal` shares. A flip goes in two steps, because Alpaca won't sell more than a
     long holds (or buy more than a short owes) in one order: the close must fill before the new side opens."""
     orders = open_orders(sym)
@@ -823,7 +846,7 @@ def momentum_trade(sym: str, held: float, goal: int, price: float, today) -> lis
             qty, side = abs(goal - held), OrderSide.BUY if goal > held else OrderSide.SELL
             order = submit_entry(MarketOrderRequest(
                 symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY,
-                client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{uuid.uuid4().hex[:8]}"), price)
+                client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{check}-{side.value}"), price)   # one per decision
             db.log("orders", symbol=key(sym), side=side.value, qty=qty, limit_price=price, order_id=str(order.id),
                    note=f"entry: momentum {'long' if goal > 0 else 'short'}")
             done.append(f"{side.value.upper()} {qty:g}")
@@ -932,7 +955,7 @@ def momentum_cycle(ctx):
         print(f"-> {sym}: momentum {now:%H:%M} ${price:,.2f} {where}: hold {held:g}")
         ensure_momentum_stop(sym)
         return
-    done = momentum_trade(sym, held, goal, price, now.date())   # raises on a failure: retried while still due
+    done = momentum_trade(sym, held, goal, price, now.date(), m)   # raises on a failure: retried while still due
     st["done"].add(m)
     label = f"long {goal}" if goal > 0 else f"short {-goal}" if goal < 0 else "flat"
     notify(f"[MOMENTUM] {now:%H:%M} {sym} ${price:,.2f}: {where} -> {label} ({', '.join(done)})")
@@ -959,7 +982,7 @@ def place_stop(symbol: str, qty: float, stop_price: float, side: OrderSide = Ord
     else:
         req = StopOrderRequest(symbol=symbol, qty=qty, side=side, time_in_force=TimeInForce.GTC,
                                stop_price=stop_price, client_order_id=client_id)
-    return trading_client.submit_order(req)
+    return send_order(req)
 
 
 def protective_stop(orders):

@@ -35,7 +35,7 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | 2 | CRITICAL | Risk | Momentum holds up to 100% of equity in QQQ with no stop order at the broker; its exits are checked every 30 minutes by the bot only. Bot down = unprotected position, held overnight if the close-out is missed. | **fixed, iteration 2** |
 | 3 | HIGH | Execution | Alpaca SDK calls have no HTTP timeout (`alpaca/common/rest.py` passes none to `requests`). A stalled connection blocks the single-threaded loop forever: no decisions, no close-out, no alert. No retry on connection errors either (the SDK retries only 429/504). | **fixed, iteration 3** |
 | 4 | HIGH | Risk | No cap on gross exposure or check of buying power. Swing (up to 100%) plus momentum (100%) is 2x by design; nothing enforces even that, and an order size is never sanity-checked against equity before it is sent. | **fixed, iteration 4** |
-| 5 | HIGH | Execution | Entry orders use random `client_order_id`s. A submit that times out after Alpaca accepted it can be sent twice within the retry window; nothing at the broker rejects the duplicate. | open |
+| 5 | HIGH | Execution | Entry orders use random `client_order_id`s. A submit that times out after Alpaca accepted it can be sent twice within the retry window; nothing at the broker rejects the duplicate. Also (found in iteration 3): the SDK re-sends POSTs on a 504 reply, and bracket, crypto and stop orders carried no id at all. | **fixed, iteration 5** |
 | 6 | HIGH | Observability | No heartbeat: if the process dies or hangs, nothing tells the operator (Telegram only reports a clean stop). No log file, console output only. The fill websocket can die silently. | open |
 | 7 | MEDIUM | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. Replay in iteration 2: break-even is ~2.7 bps a side; each extra 1 bps costs ~4.5%/yr. Raised to **HIGH**. | open |
 | 8 | MEDIUM | Quality | No CI, no lint or type-check config; 73 mypy errors and broad `except Exception` blocks unreviewed. | open |
@@ -165,21 +165,44 @@ Review: the changes of iterations 3 and 4 are reviewed together with iteration 5
 
 Re-score: **NO-GO**. Duplicate orders, heartbeat and slippage measurement remain high.
 
+### Iteration 5 (2026-11-15): idempotent order placement. Shortcoming 5 fixed.
+
+What changed (`bot.py`):
+- `send_order()` wraps every `submit_order` (entries through `submit_entry`, protective stops, swing sells). It
+  gives the order a `client_order_id` if the caller named none, so the SDK's own re-send on a 429/504 reply is
+  refused by Alpaca as a duplicate.
+- Momentum and swing entry ids are now fixed per decision: `mom-<day>-<check minute>-<side>` and
+  `swg-<day>-<symbol>-<side>`. The bot's retry after a lost reply sends the same id.
+- Alpaca's duplicate refusal (422, "client_order_id must be unique") is answered with the order already there.
+  If that order ended cancelled, rejected or expired, it raises instead of re-sending the decision under a new id.
+- Closes (`close_position`, `close_all_positions`) are DELETE requests on the position: repeating one closes
+  nothing twice.
+
+Verified: 180 tests pass (6 new): id set once and kept on a re-send, duplicate resolved to the existing order,
+dead duplicate raises, other refusals propagate, a retried momentum check reuses its id and the next check gets a
+new one, stops carry ids. Lint and type gates unchanged.
+
+Not verified: the exact status code and wording of Alpaca's duplicate refusal (taken from its API documentation
+as recalled; if it differs, the refusal is raised and alerted, which is the safe direction).
+
+Re-score: **CONDITIONAL**. Every item that could lose money without a human noticing a broken *order* is closed.
+What is left is that a broken *bot* can still go unnoticed (6), and the number the strategy lives or dies by is
+not measured (7).
+
 ## Next self-generated prompt
 
-**Iteration 5: idempotent order placement (shortcoming 5).**
+**Iteration 6: heartbeat, log file and stream watchdog (shortcoming 6).**
 
-Two ways an order can be placed twice today: (a) the SDK re-sends any request, POST included, on a 504 or 429
-reply, and Alpaca only rejects the copy if it carries the same `client_order_id`; bracket, crypto and stop orders
-carry none. (b) Momentum and swing entries use a random id suffix, so the bot's own retry 60s after a lost reply
-sends a new id; today only the position check on the next pass stands between that and a double position.
+If the process dies, hangs or loses the network, nobody is told: Telegram only reports a clean stop, console
+output is lost, and the fill websocket thread can die silently (fills then stop being logged). The kill switches
+and the close-out only work while the bot runs, so "is it running?" must be answerable from outside.
 
-1. Give every order the bot sends a `client_order_id`, set at the chokepoint if the caller gave none, so an
-   SDK-level re-send is always rejected by Alpaca as a duplicate.
-2. Make the momentum and swing entry ids deterministic per decision: momentum = day + check minute + side,
-   swing = day + symbol + side. A second submit for the same decision is then refused by Alpaca itself.
-3. Treat Alpaca's duplicate-id rejection as "already placed", not as a failure to alert on: find the existing
-   order and carry on with it.
-4. Tests: SDK-style double submit of the same request object carries the same id; a retried momentum check and a
-   retried swing symbol reuse their ids; different checks, sides and days get different ids; a duplicate
-   rejection resolves to the existing order; protective stops and closes get ids too.
+1. Dead-man heartbeat: after every loop pass that completed without error, ping `HEARTBEAT_URL` from `.env` (a
+   healthchecks.io-style URL; the service alerts when pings stop). Optional; without it the bot says so at
+   startup. A failed ping never disturbs trading.
+2. Log file: everything the bot prints and every alert also goes to a rotating `bot.log` with timestamps.
+3. Stream watchdog: each pass, if the fill-stream thread is dead, alert once and restart it.
+4. Repeat the alert for an error that persists (today it is sent once and then silent for as long as it lasts).
+5. Tests: heartbeat sent after a clean pass and not after a failed one; ping failure swallowed; no URL means no
+   request; dead stream thread restarted and alerted; persistent error re-alerted after the interval; token-like
+   URL parts never printed.

@@ -202,7 +202,7 @@ class SwingCycle(BotTestCase):
         # equity $100k x 70% / $160 live price
         self.assertEqual((req.symbol, req.side, req.qty, req.time_in_force), ("SPY", OrderSide.BUY, 437.5,
                                                                               TimeInForce.DAY))
-        self.assertTrue(req.client_order_id.startswith("swg-20261106-SPY-"))
+        self.assertEqual(req.client_order_id, "swg-20261106-SPY-buy")   # one per symbol, side and day
         logged = [c.kwargs for c in bot.db.log.call_args_list if c.args == ("orders",)]
         self.assertEqual((logged[0]["note"], logged[0]["limit_price"]), ("swing: market, target 70.0%", 160.0))
         self.assertEqual(sum(c.args == ("decisions",) for c in bot.db.log.call_args_list), 4)

@@ -185,6 +185,19 @@ class Cycle(BotTestCase):
         self.assertEqual([r.stop_price for r in self.stop_requests()], [97.97])   # protected again within the pass
         self.assertNotIn(60, self.state["done"])                       # the exit is retried in 60s
 
+    def test_a_retried_check_reuses_its_order_id_so_alpaca_refuses_a_second_entry(self):
+        self.client.submit_order.side_effect = TimeoutError("read timed out")   # sent; the reply never came
+        with self.assertRaises(TimeoutError):
+            self.cycle()
+        self.assertNotIn(30, self.state["done"])
+        self.client.submit_order.side_effect = lambda req: NS(id=f"o-{req.side.value}")
+        self.cycle(AT_1000 + timedelta(minutes=1))                              # the 60s retry, position not seen yet
+        first, second = (c.args[0].client_order_id for c in self.client.submit_order.call_args_list)
+        self.assertEqual(first, second)
+        self.today = minute_bars(np.linspace(100.0, 102.0, 60), symbol="QQQ")
+        self.cycle(AT_1000 + timedelta(minutes=30))                             # 10:30 is another decision
+        self.assertEqual(self.client.submit_order.call_args.args[0].client_order_id, "mom-20261106-60-buy")
+
     def test_flip_cancels_the_old_stop_and_protects_the_new_side(self):
         self.state["done"].add(30)
         self.state["shares"] = 100
@@ -243,7 +256,7 @@ class Cycle(BotTestCase):
         req = self.client.submit_order.call_args.args[0]
         self.assertIsInstance(req, MarketOrderRequest)
         self.assertEqual((req.symbol, req.side, req.qty, req.time_in_force), ("QQQ", OrderSide.BUY, 100, TimeInForce.DAY))
-        self.assertTrue(req.client_order_id.startswith("mom-20261106-"))
+        self.assertEqual(req.client_order_id, "mom-20261106-30-buy")   # the 10:00 check: one id per decision
         logged = next(c.kwargs for c in bot.db.log.call_args_list if c.args == ("orders",))
         self.assertEqual(logged["note"], "entry: momentum long")
         self.assertIn("-> long 100 (BUY 100)", self.notes[-1])
