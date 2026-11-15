@@ -602,6 +602,12 @@ class MainLoop(BotTestCase):
         self.assertEqual(naps, [60, 300, 60, 300, 60, 300])
         self.assertEqual(sum("ReadTimeout" in n for n in self.notes), 1)
 
+    def test_an_alert_that_cannot_be_sent_does_not_end_the_loop(self):
+        with mock.patch.object(bot, "report_loop_error", side_effect=UnicodeError("bad text")), \
+                self.assertLogs("bot", "ERROR"):
+            naps, _, _ = self.run_main([RuntimeError("boom"), None])
+        self.assertEqual(naps, [60, 300])                                          # retried, then a normal pass
+
     def test_a_stream_that_cannot_be_restarted_does_not_hold_up_trading(self):
         dead = mock.Mock(**{"is_alive.return_value": False})
         with mock.patch.object(bot, "loop_once") as once, mock.patch.object(bot, "setup_logging"), \

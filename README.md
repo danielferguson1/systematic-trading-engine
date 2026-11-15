@@ -51,8 +51,10 @@ The two parts complement each other: day trading is flat overnight and goes shor
 | `backtest.py` | `all` (default): the bot as configured. `swing`, `momentum`: each in detail. `intraday`: SMA/RSI + BTC |
 | `orb_report.py` | How ORB fills on paper: entry and stop slippage, realized R per trade |
 | `report.py` | Paper-account performance (win rate, Sharpe, max drawdown) |
-| `db.py` | SQLite log in `trades.db`: decisions, orders, fills |
+| `db.py` | SQLite log in `trades.db`: decisions, orders, fills, kill-switch state |
 | `test_*.py` | Unit tests; offline, partly on real AAPL bars in `fixtures/` |
+| `pyproject.toml`, `.github/` | Lint (`ruff check .`) and type (`mypy`) settings; the same checks plus the tests in CI |
+| `INVESTOR_AUDIT.md` | Due-diligence audit of 2026-11-15: what was wrong, what was fixed, and the conditions for real money |
 
 ## Setup
 
@@ -121,7 +123,7 @@ shrunk to fit.
 5. **15:50**: the close-out closes it. If the bot was off then, the position left over is closed the next morning
    if the bot is running before 10:00; otherwise the first check trades it to that check's target.
 
-- **Hard stop at Alpaca.** Every position has one stop order on Alpaca's servers, `MOMENTUM_STOP_PCT` (3%) from its
+- **Hard stop at Alpaca.** Every day-trading position has one stop order on Alpaca's servers, `MOMENTUM_STOP_PCT` (3%) from its
   average entry price, good till cancelled. It is there for a crash between two decisions and for when the bot, the
   PC or the network is down; it is re-checked on every 5-minute scan and cancelled before the bot trades the
   position itself. After a stop-out the next check can re-enter. It is in the backtest too (checked on every
@@ -232,7 +234,7 @@ stop at Alpaca, and the kill switches only work while the bot runs.
   the service alerts you. Treat the URL as a secret: anyone who has it can keep the check green. Without it the
   bot warns at startup, and the kill switches and the close-out silently stop working when the bot does.
 - **Log file.** Everything the console shows also goes to `bot.log` next to `bot.py`, time-stamped, rotating at
-  5 MB (5 old files kept). Error tracebacks are only there.
+  5 MB (5 old files kept). The traceback of a loop error is written once, when the error first appears.
 - **Alerts** (Telegram): fills, entries, kill switches, halts, errors. A loop error is alerted when it starts and
   again at most every `ERROR_REALERT_MIN` (30) minutes while it lasts or keeps coming back. Secrets from `.env`
   are blanked out of every message and log line.

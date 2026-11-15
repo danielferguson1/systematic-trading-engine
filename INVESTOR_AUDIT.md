@@ -12,11 +12,30 @@ Verification gate for every iteration (no CI exists yet):
 - `mypy --ignore-missing-imports --disable-error-code union-attr` error count does not grow (baseline: 23). The
   SDK types every return as `Model | dict`, which adds ~50 `union-attr` reports that say nothing about this code.
 
-## Current investment verdict: NO-GO
+## Current investment verdict: INVESTABLE, first rung only (paper now; real money through the staged gates)
 
-Baseline, 2026-11-15, before any fix. The strategy research is honest and better than most retail bots (costs
-modelled, out-of-sample split, failed strategies switched off and documented). The engineering around the money is
-not yet fit to hold it:
+After 8 iterations, 2026-11-15. Every critical and high shortcoming below is closed in code and covered by
+passing tests (198, from 129), each change went through an independent review, and lint and type checks are clean.
+
+Would I put real capital in today? **No, and not because of a defect on the list.** What stops me:
+
+1. **No track record.** The paper log holds one day of trades. The backtest is honest, but the day-trading edge
+   lives inside 2.7 bps of cost a side, and its only measure so far is the backtest's own assumption of 0.1.
+2. **The new order paths have not met the real API.** The hard stop, its cancel-and-replace around each trade,
+   the duplicate-order refusal and a full liquidation have run only against mocks. A read-only pass against the
+   paper API worked; placing orders needs an open market.
+3. **Nobody is told if the bot dies** until the owner sets `HEARTBEAT_URL`.
+
+So: run it on paper now, and take it to real money only through "Conditions for real money" at the end of this
+file. That is the rung "ready for paper / staged live capital"; it is not a recommendation to fund it.
+
+What the strategy can and cannot promise is unchanged by this audit: day trading QQQ was chosen after the same
+rules faded on SPY and lost on IWM, and its out-of-sample record is 2.5 years.
+
+### Starting point (verdict before any fix: NO-GO)
+
+The strategy research was honest and better than most retail bots (costs modelled, out-of-sample split, failed
+strategies switched off and documented). The engineering around the money was not fit to hold it:
 
 - The two live strategies are exempt from every loss limit in the code. Nothing stops the account at any loss.
 - A day-trading position of 100% of equity has no stop at the broker. If the PC sleeps, the process dies or the
@@ -37,11 +56,11 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | 4 | HIGH | Risk | No cap on gross exposure or check of buying power. Swing (up to 100%) plus momentum (100%) is 2x by design; nothing enforces even that, and an order size is never sanity-checked against equity before it is sent. | **fixed, iteration 4** |
 | 5 | HIGH | Execution | Entry orders use random `client_order_id`s. A submit that times out after Alpaca accepted it can be sent twice within the retry window; nothing at the broker rejects the duplicate. Also (found in iteration 3): the SDK re-sends POSTs on a 504 reply, and bracket, crypto and stop orders carried no id at all. | **fixed, iteration 5** |
 | 6 | HIGH | Observability | No heartbeat: if the process dies or hangs, nothing tells the operator (Telegram only reports a clean stop). No log file, console output only. The fill websocket can die silently. | **fixed, iterations 6-7** |
-| 7 | MEDIUM | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. Replay in iteration 2: break-even is ~2.7 bps a side; each extra 1 bps costs ~4.5%/yr. Raised to **HIGH**. | **fixed in code, iteration 7** (needs live orders to produce a number) |
-| 8 | MEDIUM | Quality | No CI, no lint or type-check config; 73 mypy errors and broad `except Exception` blocks unreviewed. | open |
-| 9 | MEDIUM | Strategy | Momentum on QQQ was picked after the same rules faded on SPY and lost on IWM (selection bias, stated in the README). Out-of-sample record 2.5 years. Swing and momentum were backtested "together" but the live paper record is one week. Not fixable in code: needs a paper track record and a staged capital plan with stop conditions. | open |
-| 10 | LOW | Ops | Windows-only (`msvcrt`), runs on a desktop inside OneDrive (SQLite file is cloud-synced; sleep kills the bot). | open |
-| 11 | LOW | Security | Clean today: `.env` is git-ignored and was never committed, no key-shaped strings in git history, Telegram token kept out of error text, `paper=True` hard-coded. `ALPACA_PAPER` in `.env` is read by nothing (misleading). No dependency hashes. | open (minor) |
+| 7 | HIGH (was MEDIUM) | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. Replay in iteration 2: break-even is ~2.7 bps a side; each extra 1 bps costs ~4.5%/yr. Raised to **HIGH**. | **fixed in code, iteration 7** (needs live orders to produce a number) |
+| 8 | MEDIUM | Quality | No CI, no lint or type-check config; 73 mypy errors and broad `except Exception` blocks unreviewed. | **fixed, iteration 8** (0 type errors; CI written, not yet run) |
+| 9 | MEDIUM | Strategy | Momentum on QQQ was picked after the same rules faded on SPY and lost on IWM (selection bias, stated in the README). Out-of-sample record 2.5 years. Swing and momentum were backtested "together" but the live paper record is one week. Not fixable in code: needs a paper track record and a staged capital plan with stop conditions. | **open: cannot be fixed in code.** Gated by the conditions for real money |
+| 10 | LOW | Ops | Windows-only (`msvcrt`), runs on a desktop inside OneDrive (SQLite file is cloud-synced; sleep kills the bot). | open, accepted (low). Mitigated by the hard stop, heartbeat and log file |
+| 11 | LOW | Security | Clean today: `.env` is git-ignored and was never committed, no key-shaped strings in git history, Telegram token kept out of error text, `paper=True` hard-coded. `ALPACA_PAPER` in `.env` is read by nothing (misleading). No dependency hashes. | **fixed, iterations 7-8** (secrets scrubbed from logs and alerts; `ALPACA_PAPER=false` refused). Dependency hashes: open, low |
 
 ## Iteration log
 
@@ -256,17 +275,83 @@ Re-score: **CONDITIONAL**. Every critical and high item is closed in code and co
 errors (8, medium), deployment (10, low), security leftovers (11, low), and the one thing code cannot supply: a
 track record (9). Nothing in this audit has yet run against the real Alpaca API.
 
-## Next self-generated prompt
+### Iteration 8 (2026-11-15): lint, type and CI configuration; paper-only guard; first run against the real API.
 
-**Iteration 8: CI, lint and type configuration, zero type errors; security leftovers (shortcomings 8 and 11).**
+What changed (`pyproject.toml`, `.github/workflows/ci.yml`, `bot.py`, `metrics.py`, `backtest.py`):
+- `pyproject.toml` fixes the gate: `ruff check .` (rules F, E9, B, S110, S113) and `mypy` over all 11 source
+  files, `union-attr` off for the SDK's `Model | dict` returns.
+- All remaining type errors fixed (73 at the start, 0 now) with annotations and fail-closed defaults; no ignores.
+- GitHub Actions workflow: tests, ruff, mypy on a Windows runner. **Not yet run**: nothing was pushed.
+- `check_config()` refuses to start if `.env` sets `ALPACA_PAPER` to anything but a true value. The code is
+  paper-only (`paper=True` is fixed); the setting can no longer suggest otherwise.
 
-1. `pyproject.toml`: ruff (rules F, E9, B, S110, S113) and mypy (`union-attr` off for the SDK's `Model | dict`
-   returns, missing imports ignored) so the gate is one command each, the same locally and in CI.
-2. Fix the 16 remaining mypy errors properly (annotations, a real bug if one hides there), not with ignores.
-3. GitHub Actions workflow: on push and pull request, install `requirements.txt`, run `python -m unittest`,
-   `ruff check`, `mypy`. Windows runner (the bot imports `msvcrt`).
-4. `ALPACA_PAPER` in `.env` is read by nothing. Make it honest: the bot refuses to start if it is set to anything
-   but a true value, saying that live trading is not supported by this code.
-5. Then run one read-only pass against the Alpaca paper API with the market closed (clock, account, kill switch,
-   fill reconciliation: nothing that places an order) and record what the real API returned.
+Verified locally: 197 tests pass, `ruff check .` clean, `mypy` reports no issues in 11 files.
+
+Read-only run against the Alpaca paper API (Sunday, market closed; order calls blocked in the script, temp
+database, no Telegram), the first contact of the new code with the real API:
+
+| check | result |
+|---|---|
+| clock through the timeout adapter | 0.5s, market closed |
+| account | active, equity about $10,100, margin multiplier 4, shorting enabled |
+| `kill_switch()` | no switch; high-water mark stored |
+| positions and open orders | 1 swing position (SPY) with a market value, no open orders |
+| `loop_once()` with the market closed | completed, placed nothing |
+| `reconcile_fills()` | completed, nothing missing in the last day |
+| unknown `client_order_id` lookup | `APIError` 404 |
+| swing daily bars | 310 rows to the last session, no gaps in the 220 the rules need |
+| `momentum_prepare()` on a non-session day | refuses ("not a session"), as designed |
+| QQQ | tradable and shortable |
+
+Still never run against the real API, because they need an open market and a real order: placing, replacing and
+cancelling the hard stop; the duplicate-id refusal; `close_all_positions` per-symbol status codes; the fill
+stream.
+
+How often the kill switches would have fired (swing + momentum replayed offline on the cached 2016-10 to 2026-11
+data; reproduces the README: swing +8.8%/yr, momentum +12.0%, together +22.0%, max drawdown -18.5%):
+
+| switch | fired |
+|---|---|
+| daily loss 3% (close-to-close proxy) | 5 days of 2,528: 2018-02-05, 2018-10-11, 2020-02-27, 2020-03-03, 2020-03-18 |
+| drawdown 20% | never; the deepest was -18.5%, so the margin is 1.5 points |
+
+So the switches leave the tested behaviour almost untouched and act where the test has nothing to say.
+
+## Conditions for real money
+
+The code trades the paper account only, on purpose. These are the gates I would hold it to before changing that.
+
+**Stage 0, now: paper burn-in.** Before the first session:
+1. Create a dead-man check and put its URL in `.env` as `HEARTBEAT_URL` (README, "Heartbeat"). Without it a dead
+   bot is silent, and every protection except the 3% hard stop on QQQ needs the bot alive.
+2. Push the branch so CI runs once; it has never run.
+
+Watch for these in `bot.log` during the first sessions, because no test and no dry run can show them:
+- after the first day-trading entry: `hard stop at $... for N` and a matching stop order in the Alpaca dashboard;
+- at the next exit or flip: the stop is cancelled first, no order is rejected for held shares;
+- at 15:50: the position and its stop are both gone;
+- the daily summary carries a `Day-trading slippage` line once orders have filled;
+- once, on purpose, with a position open: create the `HALT` file, see everything close, delete it, see trading
+  resume.
+
+**Gate to stage 1 (first real money).** All of:
+- 60 trading sessions on paper, bot alive at every decision time on at least 57 of them (heartbeat record);
+- at least 40 measured day-trading orders, average slippage at or below 1.0 bps a side. Paper fills are kinder
+  than real ones (no queue, no market impact), so this is a floor for the real figure, not an estimate of it;
+- the bot's decisions on those days equal a replay of `backtest.py` on the same days at 95% of checks or more;
+- no unexplained alert, no unprotected position, no duplicate order, no manual repair;
+- CI green; the switch to the live endpoint made as a reviewed code change, with keys that can trade but not
+  withdraw; Alpaca's day-trading rules for the real account's size confirmed (README, "Notes").
+
+**Stage 1: at most 10% of the intended capital, `MOMENTUM_SIZE = 0.5`, `KILL_DRAWDOWN_PCT = 0.10`, 60 sessions.**
+Stop conditions, any one: real slippage above 1.5 bps a side over 40 orders (stop day trading, keep swing);
+drawdown switch fires; a duplicate order or an unprotected position.
+
+**Stage 2: 50%, then full size**, each after 60 clean sessions with slippage at or below 1.0 bps.
+
+**Standing kill criterion for the strategy, at any stage:** day trading's trailing 12-month return below zero.
+The same rules on SPY went from the paper's results to +1.9%/yr after publication; QQQ can follow.
+
+Not modelled anywhere, and the owner's to weigh: taxes (day trading produces short-term gains only), and that
+the "together" figure needs 2x intraday margin.
 

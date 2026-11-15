@@ -1690,7 +1690,10 @@ def main():
         except KeyboardInterrupt:
             break
         except Exception as err:
-            report_loop_error(err)
+            try:
+                report_loop_error(err)
+            except Exception:   # an alert that can't be sent must not be what ends the trading loop
+                log.exception("could not report a loop error")
             if sleep_with_key_listener(60):
                 break
 
