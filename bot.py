@@ -10,14 +10,19 @@ Qwen can only veto an SMA/RSI or crypto BUY after reading recent headlines.
 import csv
 import io
 import json
+import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
+from typing import Any
 
 import msvcrt
 import pandas as pd
@@ -50,6 +55,8 @@ import orb
 import strategy
 import swing
 
+log = logging.getLogger("bot")   # main() sends it to the console and bot.log; under test it has no handlers
+
 load_dotenv()
 API_KEY, SECRET_KEY = os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY")
 if not (API_KEY and SECRET_KEY):
@@ -76,7 +83,9 @@ class _Timeout(HTTPAdapter):
 # A request that never reached Alpaca (connection error) is retried whatever it is. One that was sent and got no
 # reply is retried only if it is a GET: an order that timed out may have been accepted. 429 and 504 replies are
 # retried by the SDK itself.
-_RETRY = Retry(total=3, connect=3, read=2, status=0, other=0, allowed_methods=frozenset({"GET"}), backoff_factor=0.5)
+# respect_retry_after_header=False: otherwise urllib3 swallows a 429 that carries Retry-After and the SDK never sees it.
+_RETRY = Retry(total=3, connect=3, read=1, status=0, other=0, allowed_methods=frozenset({"GET"}), backoff_factor=0.5,
+               respect_retry_after_header=False)
 for _client in (trading_client, data_client, crypto_client, news_client, screener_client):
     _client._session.mount("https://", _Timeout(max_retries=_RETRY))   # an AttributeError here means the SDK
     # changed: stop rather than trade without timeouts
@@ -130,7 +139,7 @@ def et_day_start(now) -> str:
 
 def notify(msg: str):
     """Print, and send to Telegram if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set."""
-    print(msg)
+    log.info(msg)
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not (token and chat_id):
         return
@@ -138,7 +147,7 @@ def notify(msg: str):
         requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
                       data={"chat_id": chat_id, "text": msg}, timeout=10).raise_for_status()
     except requests.RequestException as e:
-        print(f"   (alert failed: {type(e).__name__})")  # str(e) would print the token-bearing URL
+        log.info(f"   (alert failed: {type(e).__name__})")  # str(e) would print the token-bearing URL
 
 
 # ---------- kill switches (whole account, every strategy) ----------
@@ -239,10 +248,14 @@ def send_order(request):
         if e.status_code != 422 or "client_order_id" not in str(e):
             raise
     order = trading_client.get_order_by_client_id(request.client_order_id)
-    if order.status in DEAD:
-        raise RuntimeError(f"order {request.client_order_id} was already sent and ended "
-                           f"{getattr(order.status, 'value', order.status)}; not sending it again")
-    print(f"   order {request.client_order_id} was already at Alpaca: using it, not sending a second one")
+    same = (key(order.symbol) == key(request.symbol) and order.side == request.side
+            and abs(float(order.qty or 0) - float(request.qty or 0)) < 1e-9)
+    if order.status in DEAD or not same:   # not the same live order: never pass it off as this one
+        raise RuntimeError(f"order {request.client_order_id} was already sent ("
+                           f"{getattr(order.status, 'value', order.status)}, {float(order.qty or 0):g} of which "
+                           f"{float(getattr(order, 'filled_qty', 0) or 0):g} filled); not sending "
+                           f"{float(request.qty or 0):g} again under the same id")
+    log.info(f"   order {request.client_order_id} was already at Alpaca: using it, not sending a second one")
     return order
 
 
@@ -894,7 +907,7 @@ def ensure_momentum_stop(sym: str) -> str:
     place_stop(sym, abs(qty), stop, exit_side, client_id=f"{MOM_PREFIX}stop-{uuid.uuid4().hex[:12]}")
     db.log("orders", symbol=key(sym), side=exit_side.value, qty=abs(qty), stop_price=stop,
            note="momentum protective stop")
-    print(f"   {sym}: hard stop at ${stop:,.2f} for {abs(qty):g} (entry ${float(pos.avg_entry_price):,.2f})")
+    log.info(f"   {sym}: hard stop at ${stop:,.2f} for {abs(qty):g} (entry ${float(pos.avg_entry_price):,.2f})")
     return f"placed stop {stop:.2f}"
 
 
@@ -937,7 +950,7 @@ def momentum_cycle(ctx):
     o, sig = momentum.session_open(bars, st["open"]), st["sigma"][k]
     if pd.isna(sig) or pd.isna(price) or pd.isna(vwap):
         st["done"].add(m)
-        print(f"-> {sym}: momentum {now:%H:%M} skipped (no noise area or price at minute {k + 1})")
+        log.info(f"-> {sym}: momentum {now:%H:%M} skipped (no noise area or price at minute {k + 1})")
         return
     if st["shares"] is None:
         st["shares"] = momentum.shares(ctx["last_equity"], o)
@@ -952,7 +965,7 @@ def momentum_cycle(ctx):
              f"inside the noise area (${lower:,.2f}-${upper:,.2f}) or on the wrong side of VWAP ${vwap:,.2f}")
     if goal == held:
         st["done"].add(m)
-        print(f"-> {sym}: momentum {now:%H:%M} ${price:,.2f} {where}: hold {held:g}")
+        log.info(f"-> {sym}: momentum {now:%H:%M} ${price:,.2f} {where}: hold {held:g}")
         ensure_momentum_stop(sym)
         return
     done = momentum_trade(sym, held, goal, price, now.date(), m)   # raises on a failure: retried while still due
@@ -1015,7 +1028,7 @@ def flatten(symbol: str):
     except Exception as e:
         if position_gone(symbol):  # its own stop/target filled moments ago: nothing to protect
             db.log("orders", symbol=key(symbol), side="sell", note="close skipped: already closed")
-            print(f"   {symbol} was already closed")
+            log.info(f"   {symbol} was already closed")
             return
         restore_stop(symbol, stop_price, e, stop_side or OrderSide.SELL)
         raise
@@ -1122,7 +1135,7 @@ def cancel_stale_entries(orders, now: datetime) -> list:
             trading_client.cancel_order_by_id(o.id)
             db.log("orders", symbol=key(o.symbol), side="buy", order_id=str(o.id), note="cancel stale entry")
             refund_unfilled_risk(o)
-            print(f"   Cancelled stale entry for {o.symbol}")
+            log.info(f"   Cancelled stale entry for {o.symbol}")
         else:
             pending.append(o)
     return pending
@@ -1265,8 +1278,8 @@ def enter_crypto(symbol, qty, ask, row, ctx) -> str:
 
 # ---------- main cycle ----------
 
-state = {"kill": None, "halted": False, "loss_alert_day": None, "flatten_day": None, "flatten_time": None,
-         "summary_day": None, "last_error": None, "news_down": False, "symbol_errors": {},
+state: dict[str, Any] = {"kill": None, "halted": False, "loss_alert_day": None, "flatten_day": None, "flatten_time": None,
+         "summary_day": None, "last_error": None, "last_error_at": 0.0, "news_down": False, "symbol_errors": {},
          "scan_day": None, "scanned": []}
 
 
@@ -1274,7 +1287,7 @@ def scan_symbol(symbol, df, spy_up, ctx):
     if df is None or len(df) < 21:
         return
     if not strategy.bar_is_fresh(df.index[-1], ctx["now"]):
-        print(f"-> {symbol}: latest bar {df.index[-1].astimezone():%m-%d %H:%M} is stale, skipping")
+        log.info(f"-> {symbol}: latest bar {df.index[-1].astimezone():%m-%d %H:%M} is stale, skipping")
         return
     crypto = is_crypto(symbol)
     prev, row = df.iloc[-2], df.iloc[-1]
@@ -1301,14 +1314,14 @@ def scan_symbol(symbol, df, spy_up, ctx):
     detail = f"rsi={row.rsi_14:.1f} sma5={row.sma_5:.2f} sma20={row.sma_20:.2f} " \
              f"vwap={row.vwap:.2f} relvol={row.rel_volume:.2f} regime_ok={regime_ok} {result}"
     db.log("decisions", symbol=key(symbol), action=action, price=float(row.close), detail=detail)
-    print(f"-> {symbol}: {action} | {detail}")
+    log.info(f"-> {symbol}: {action} | {detail}")
 
 
 def run_trading_cycle(clock, stocks: bool):
     now = clock.timestamp
     minutes_to_close = (clock.next_close - now).total_seconds() / 60
     what = f"stocks ({minutes_to_close:.0f} min to close)" if stocks else "stocks closed"
-    print(f"\n[{now.astimezone():%Y-%m-%d %H:%M:%S}] Scan: {what}"
+    log.info(f"\n[{now.astimezone():%Y-%m-%d %H:%M:%S}] Scan: {what}"
           + (f", crypto {', '.join(crypto_symbols())}" if crypto_symbols() else ""))
     if llm_in_use() and state["news_down"]:
         check_ollama()  # sends the recovery alert once Ollama is back
@@ -1348,7 +1361,7 @@ def run_trading_cycle(clock, stocks: bool):
         bars = fetch_stock_bars(sorted(set(watch) | {config.REGIME_SYMBOL}), now)
         spy = bars.get(config.REGIME_SYMBOL)
         if spy is None or spy.empty or not strategy.bar_is_fresh(spy.index[-1], now):
-            print("   No fresh SPY bar yet (e.g. first minutes after the open), skipping stocks this scan.")
+            log.info("   No fresh SPY bar yet (e.g. first minutes after the open), skipping stocks this scan.")
         else:
             spy_up = strategy.regime_up(spy.iloc[-1])
             jobs += [(s, bars.get(s), spy_up) for s in watch]
@@ -1379,7 +1392,7 @@ def report_symbol_error(symbol: str, error: Exception):
     """Alert once per distinct error per symbol, not every scan. Cleared after a clean scan."""
     msg = f"   Error on {symbol}: {type(error).__name__}: {error}"
     if state["symbol_errors"].get(symbol) == msg:
-        print(msg)
+        log.info(msg)
         return
     state["symbol_errors"][symbol] = msg
     notify(msg)
@@ -1420,7 +1433,7 @@ def flatten_all_once(now):
     closed = close_intraday()
     state["flatten_day"], state["flatten_time"] = now.date(), now
     msg = f"[EOD] Closed {', '.join(closed)} before the close." if closed else "[EOD] No intraday stock positions to close."
-    (notify if closed else print)(msg)
+    (notify if closed else log.info)(msg)
 
 
 def maybe_send_daily_summary(now):
@@ -1517,7 +1530,7 @@ def loop_once():
     kill = state["kill"] = kill_switch(now)   # first: if it raises, the last known switch stays on
     if kill == "halt":
         halt_account()
-        print(f"HALTED: nothing trades until {config.HALT_FILE} is deleted.")
+        log.info(f"HALTED: nothing trades until {config.HALT_FILE} is deleted.")
         return
     if state["halted"]:
         state["halted"] = False
@@ -1537,17 +1550,62 @@ def loop_once():
     if stocks or crypto_symbols():
         run_trading_cycle(clock, stocks)
     if not clock.is_open:
-        print(f"Stock market closed. Next open {clock.next_open.astimezone():%Y-%m-%d %H:%M}.")
+        log.info(f"Stock market closed. Next open {clock.next_open.astimezone():%Y-%m-%d %H:%M}.")
+
+
+def setup_logging():
+    """The console as before, plus bot.log (rotating, time-stamped): the console is gone when the window closes."""
+    file = RotatingFileHandler(config.LOG_PATH, maxBytes=5_000_000, backupCount=5, encoding="utf-8")
+    file.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    log.setLevel(logging.INFO)
+    log.handlers = [logging.StreamHandler(sys.stdout), file]
+    log.propagate = False
+
+
+def start_stream():
+    """The fill stream (a websocket) on its own thread: it writes fills to trades.db and alerts them."""
+    stream = TradingStream(API_KEY, SECRET_KEY, paper=True)
+    stream.subscribe_trade_updates(on_trade_update)
+    thread = threading.Thread(target=stream.run, daemon=True)
+    thread.start()
+    return stream, thread
+
+
+def heartbeat():
+    """Dead man's switch: ping HEARTBEAT_URL (.env; e.g. a healthchecks.io check) after each pass that worked. That
+    service alerts when the pings stop, which is the only way to hear about a dead PC, process or network: the bot
+    can't report its own death. A failed ping never disturbs trading."""
+    url = os.getenv("HEARTBEAT_URL")
+    if not url:
+        return
+    try:
+        requests.get(url, timeout=10)
+    except requests.RequestException as e:
+        log.info(f"   (heartbeat failed: {type(e).__name__})")  # str(e) would print the URL, which is the secret
+
+
+def report_loop_error(err: Exception):
+    """Alert a main-loop error when it is new, then every ERROR_REALERT_MIN for as long as it lasts (not every
+    minute, and not just once). The traceback goes to the log, once."""
+    msg = f"[!] {type(err).__name__}: {err}"
+    new = msg != state["last_error"]
+    if new or time.monotonic() - state["last_error_at"] >= config.ERROR_REALERT_MIN * 60:
+        if new:
+            log.info("".join(traceback.format_exception(err)).rstrip())
+        notify(msg + (" (retrying every 60s)" if new else " (still failing; retrying every 60s)"))
+        state["last_error"], state["last_error_at"] = msg, time.monotonic()
 
 
 def main():
+    setup_logging()
     check_config()
     db.init()
-    stream = TradingStream(API_KEY, SECRET_KEY, paper=True)
-    stream.subscribe_trade_updates(on_trade_update)
-    threading.Thread(target=stream.run, daemon=True).start()
+    stream, thread = start_stream()
 
     notify(startup_banner())
+    if not os.getenv("HEARTBEAT_URL"):
+        notify("[!] No HEARTBEAT_URL in .env: if this PC, the bot or the network goes down, nothing will tell you, "
+               "and the kill switches and the close-out only work while the bot runs. See README, 'Heartbeat'.")
     if llm_in_use():
         check_ollama()
     if config.STRATEGY == "sma_rsi" and config.USE_EARNINGS_CHECK and not earnings_check_on():
@@ -1557,18 +1615,20 @@ def main():
         try:
             if key_pressed():
                 break
+            if not thread.is_alive():
+                notify("[!] The fill stream stopped; restarting it. Fills in between are missing from trades.db "
+                       "(Alpaca has them).")
+                stream, thread = start_stream()
             loop_once()
             state["last_error"] = None
+            heartbeat()
             if sleep_with_key_listener(seconds_until_next_bar()):
                 break
 
         except KeyboardInterrupt:
             break
         except Exception as err:
-            msg = f"[!] {type(err).__name__}: {err}"
-            if msg != state["last_error"]:  # don't spam the same alert every minute
-                notify(msg + " (retrying every 60s)")
-                state["last_error"] = msg
+            report_loop_error(err)
             if sleep_with_key_listener(60):
                 break
 

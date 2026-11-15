@@ -131,4 +131,7 @@ ORB_PREPARE_AT = 9 * 60         # minutes after midnight ET: build the day's uni
 ORB_PLACE_BY = 9 * 60 + 45      # entries go in after the 9:30 bar closes; skipped for the day after this
 ORB_WORKERS = 8                 # parallel data requests (Alpaca allows 200/min)
 
+ERROR_REALERT_MIN = 30          # a main-loop error that lasts is alerted again this often
+
 DB_PATH = Path(__file__).with_name("trades.db")
+LOG_PATH = Path(__file__).with_name("bot.log")   # everything the console shows, time-stamped; rotates at 5 MB

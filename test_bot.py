@@ -26,7 +26,8 @@ class BotTestCase(unittest.TestCase):
             patcher = mock.patch.object(bot, target, new)
             patcher.start()
             self.addCleanup(patcher.stop)
-        bot.state.update(kill=None, halted=False, flatten_day=None, flatten_time=None, summary_day=None, news_down=False,
+        bot.time.monotonic.return_value = 0.0
+        bot.state.update(kill=None, halted=False, last_error=None, last_error_at=0.0, flatten_day=None, flatten_time=None, summary_day=None, news_down=False,
                          scan_day=None, scanned=[], symbol_errors={})
         self.client.get_account.return_value = NS(equity="100000", last_equity="100000")
         self.client.get_all_positions.return_value = []
@@ -439,16 +440,22 @@ class SendOrder(BotTestCase):
 
     def test_alpacas_duplicate_refusal_is_answered_with_the_order_already_there(self):
         self.client.submit_order.side_effect = DUPLICATE     # the first copy got through, its reply was lost
-        self.client.get_order_by_client_id.return_value = there = NS(id="o-1", status=OrderStatus.FILLED)
-        self.assertIs(bot.send_order(NS(symbol="QQQ", client_order_id="mom-20261106-30-buy")), there)
+        self.client.get_order_by_client_id.return_value = there = NS(
+            id="o-1", status=OrderStatus.FILLED, symbol="QQQ", side=OrderSide.BUY, qty="100")
+        req = NS(symbol="QQQ", side=OrderSide.BUY, qty=100, client_order_id="mom-20261106-30-buy")
+        self.assertIs(bot.send_order(req), there)
         self.client.get_order_by_client_id.assert_called_once_with("mom-20261106-30-buy")
         self.assertEqual(self.client.submit_order.call_count, 1)
 
-    def test_a_duplicate_of_an_order_that_died_is_not_sent_again_under_a_new_id(self):
+    def test_a_duplicate_that_died_or_is_a_different_order_raises(self):
         self.client.submit_order.side_effect = DUPLICATE
-        self.client.get_order_by_client_id.return_value = NS(id="o-1", status=OrderStatus.CANCELED)
-        with self.assertRaisesRegex(RuntimeError, "swg-20261106-SPY-buy was already sent and ended canceled"):
-            bot.send_order(NS(symbol="SPY", client_order_id="swg-20261106-SPY-buy"))
+        req = NS(symbol="SPY", side=OrderSide.BUY, qty=10, client_order_id="swg-20261106-SPY-buy")
+        for status, qty in ((OrderStatus.CANCELED, "10"),     # ended unfilled: not re-sent under a new id
+                            (OrderStatus.FILLED, "437.5")):   # an earlier, different buy: not passed off as this one
+            self.client.get_order_by_client_id.return_value = NS(
+                id="o-1", status=status, symbol="SPY", side=OrderSide.BUY, qty=qty, filled_qty="0")
+            with self.assertRaisesRegex(RuntimeError, r"swg-20261106-SPY-buy was already sent \(.*not sending 10 "):
+                bot.send_order(req)
 
     def test_any_other_refusal_is_raised(self):
         refused = APIError('{"code": 40310000, "message": "insufficient buying power"}',
@@ -490,7 +497,8 @@ class Transport(unittest.TestCase):
             bot._RETRY.increment(method="POST", url="/v2/orders", error=no_reply)
         with self.assertRaises(ReadTimeoutError):   # nor a close or a cancel
             bot._RETRY.increment(method="DELETE", url="/v2/positions/QQQ", error=no_reply)
-        self.assertEqual(bot._RETRY.increment(method="GET", url="/v2/account", error=no_reply).read, 1)
+        self.assertEqual(bot._RETRY.increment(method="GET", url="/v2/account", error=no_reply).read, 0)
+        self.assertFalse(bot._RETRY.is_retry("GET", 429, has_retry_after=True))   # a 429 goes back to the SDK's retry
         self.assertEqual(bot._RETRY.increment(method="POST", url="/v2/orders", error=never_sent).connect, 2)
 
     def test_a_server_that_never_answers_times_out_and_the_order_is_sent_once(self):
@@ -518,20 +526,73 @@ class Transport(unittest.TestCase):
         self.assertEqual(len(accepted), 1)
 
 
+PING = "https://hc.example/ping/secret-uuid"
+
+
 class MainLoop(BotTestCase):
-    def test_a_timeout_in_the_loop_is_alerted_once_and_retried_every_minute(self):
-        timeout = bot.requests.exceptions.ReadTimeout("read timed out")
-        with mock.patch.object(bot, "loop_once", side_effect=[timeout, timeout, None]) as once, \
-                mock.patch.object(bot, "TradingStream"), mock.patch.object(bot, "threading"), \
+    def run_main(self, passes, alive=(True,), url=PING):
+        """main() for len(passes) loop passes (each None or an exception to raise). Returns (naps, pings, starts)."""
+        threads = [mock.Mock(**{"is_alive.return_value": a}) for a in alive]
+        threads += [threads[-1]] * len(passes)
+        env = {"HEARTBEAT_URL": url} if url else {}
+        with mock.patch.object(bot, "loop_once", side_effect=passes), \
+                mock.patch.object(bot, "setup_logging"), \
+                mock.patch.object(bot, "start_stream", side_effect=[(mock.Mock(), t) for t in threads]) as starts, \
                 mock.patch.object(bot, "key_pressed", return_value=False), \
                 mock.patch.object(bot, "seconds_until_next_bar", return_value=300), \
-                mock.patch.object(bot, "sleep_with_key_listener", side_effect=[False, False, True]) as nap:
+                mock.patch.object(bot, "sleep_with_key_listener",
+                                  side_effect=[False] * (len(passes) - 1) + [True]) as nap, \
+                mock.patch.object(bot.requests, "get") as ping, mock.patch.dict(os.environ, env), \
+                mock.patch.dict(os.environ) as environ:
+            if not url:
+                environ.pop("HEARTBEAT_URL", None)
             bot.main()
-        self.assertEqual(once.call_count, 3)                                       # the loop survived both
-        self.assertEqual([c.args[0] for c in nap.call_args_list], [60, 60, 300])   # retry, retry, normal pace
+        return [c.args[0] for c in nap.call_args_list], ping, starts
+
+    def test_a_timeout_in_the_loop_is_alerted_once_and_retried_every_minute(self):
+        timeout = bot.requests.exceptions.ReadTimeout("read timed out")
+        naps, ping, _ = self.run_main([timeout, timeout, None])
+        self.assertEqual(naps, [60, 60, 300])                                      # retry, retry, normal pace
         self.assertEqual(sum("ReadTimeout" in n for n in self.notes), 1)           # one alert for the repeated error
         self.assertIsNone(bot.state["last_error"])
         self.assertEqual(self.notes[-1], "=== Bot stopped ===")
+        ping.assert_called_once_with(PING, timeout=10)                             # only the pass that worked
+
+    def test_an_error_that_lasts_is_alerted_again_after_half_an_hour(self):
+        err = RuntimeError("swing: SPY: no fresh price")
+        for at in (0, 60, 1740, 1800, 1860):
+            bot.time.monotonic.return_value = at
+            bot.report_loop_error(err)
+        self.assertEqual(len(self.notes), 2)
+        self.assertIn("still failing", self.notes[1])
+        bot.report_loop_error(RuntimeError("something else"))                      # a new error: at once
+        self.assertEqual(len(self.notes), 3)
+
+    def test_without_a_heartbeat_url_nothing_is_pinged_and_the_startup_says_so(self):
+        _, ping, _ = self.run_main([None], url=None)
+        ping.assert_not_called()
+        self.assertTrue(any("No HEARTBEAT_URL" in n for n in self.notes))
+
+    def test_a_failed_ping_is_swallowed_and_never_prints_the_url(self):
+        failure = bot.requests.exceptions.ConnectionError(f"Max retries exceeded with url: {PING}")
+        with mock.patch.object(bot.requests, "get", side_effect=failure), \
+                mock.patch.dict(os.environ, {"HEARTBEAT_URL": PING}), self.assertLogs("bot", "INFO") as logged:
+            bot.heartbeat()
+        self.assertEqual(logged.output, ["INFO:bot:   (heartbeat failed: ConnectionError)"])
+        self.assertEqual(self.notes, [])
+
+    def test_a_dead_fill_stream_is_restarted_and_alerted(self):
+        _, _, starts = self.run_main([None, None], alive=(False, True))
+        self.assertEqual(starts.call_count, 2)                                     # at startup, then the restart
+        self.assertEqual(sum("fill stream stopped" in n for n in self.notes), 1)
+
+    def test_start_stream_subscribes_and_runs_on_a_daemon_thread(self):
+        with mock.patch.object(bot, "TradingStream") as stream_cls, mock.patch.object(bot, "threading") as th:
+            stream, thread = bot.start_stream()
+        stream.subscribe_trade_updates.assert_called_once_with(bot.on_trade_update)
+        th.Thread.assert_called_once_with(target=stream.run, daemon=True)
+        thread.start.assert_called_once()
+        self.assertTrue(stream_cls.call_args.kwargs["paper"])
 
 
 class EquityCurve(unittest.TestCase):

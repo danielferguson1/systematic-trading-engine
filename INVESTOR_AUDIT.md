@@ -189,7 +189,58 @@ Re-score: **CONDITIONAL**. Every item that could lose money without a human noti
 What is left is that a broken *bot* can still go unnoticed (6), and the number the strategy lives or dies by is
 not measured (7).
 
+### Review of iterations 3-5 (ECC `code-reviewer`), fixed in the iteration 6 commit
+
+No critical or high findings. Three medium, all fixed and tested:
+- The retry policy would have swallowed a 429 reply carrying `Retry-After` before the SDK's own back-off saw it.
+  `respect_retry_after_header=False` now.
+- `send_order` returned whatever order held a duplicate id. It now raises unless that order is live and has the
+  same symbol, side and quantity (a same-day second swing buy, or a momentum top-up after a partial fill, is
+  alerted instead of being passed off as placed).
+- A hung GET could stall the loop about 90s; one read retry now (about 60s).
+
+Low, not changed: once swing is fully invested, an equity drop of about 5% while momentum is still held can make
+the 2.1x cap refuse a swing buy. The 3% daily kill fires first. Reviewer's untested cases still open: a momentum
+retry driven through the duplicate path end to end; swing at 1x plus momentum near the cap.
+
+### Iteration 6 (2026-11-15): heartbeat, log file, stream watchdog. Shortcoming 6 fixed in code. NOT YET REVIEWED.
+
+What changed (`bot.py`, `config.py`, `.gitignore`):
+- `heartbeat()`: after each loop pass that worked, pings `HEARTBEAT_URL` from `.env` (a dead-man check such as
+  healthchecks.io). No URL: the bot says so at startup. A failed ping is swallowed and never prints the URL.
+- All output goes through a logger to the console and a rotating, time-stamped `bot.log` (`setup_logging`).
+  Tracebacks of loop errors are logged once.
+- A dead fill-stream thread is alerted and restarted (`start_stream`).
+- A loop error that lasts is alerted again every `ERROR_REALERT_MIN` (30) minutes (`report_loop_error`).
+
+Verified: 185 tests pass (5 new in `MainLoop`). Lint clean. Type gate 16 (was 23: `state` is now annotated).
+
+Still to do for this iteration: independent review; README section "Heartbeat" (the startup message refers to
+it and it does not exist yet); `HEARTBEAT_URL` is not set in `.env`, so the heartbeat is off until the owner
+creates a check and adds the URL.
+
+Re-score: **CONDITIONAL**. Open: 7 (slippage measurement, high), 8 (CI), 9 (track record), 10, 11.
+
+## Loop status: stopped early at a usage limit, exit criteria NOT met
+
+Done and committed: iterations 1-6. Not done: review of iteration 6, README heartbeat section, iteration 7
+(slippage report), iteration 8 (CI, lint config, remaining 16 type errors), a read-only smoke test against the
+Alpaca paper API (nothing in this audit has run against the real API), the final investment memo.
+Resume from the prompt below, after the two leftovers of iteration 6.
+
 ## Next self-generated prompt
+
+**Iteration 7: measure live slippage against the backtest (shortcoming 7, high).**
+
+The momentum backtest assumes about 0.1 bps of cost per side and breaks even at about 2.7 bps (iteration 2). Each
+order row in `trades.db` has the decision price (`orders.limit_price`) and each fill has the real price, joined by
+`order_id`. Add `metrics.slippage(orders, fills)`: per order, signed bps of fill VWAP against the decision price
+(positive = worse than decided), split by momentum and swing; print it in `report.py`, add the day's average to
+the daily summary, and alert when the running 20-trade momentum average is above `MAX_SLIPPAGE_BPS` (1.5).
+`flatten()` logs neither an order id nor a price, so close-out fills cannot be matched yet: log both.
+Tests: buy and sell signs, partial fills averaged by quantity, orders with no fill ignored, the alert threshold.
+
+**Previous prompt (iteration 6), kept for its two leftovers:**
 
 **Iteration 6: heartbeat, log file and stream watchdog (shortcoming 6).**
 
