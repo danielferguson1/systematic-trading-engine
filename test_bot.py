@@ -26,7 +26,7 @@ class BotTestCase(unittest.TestCase):
             patcher = mock.patch.object(bot, target, new)
             patcher.start()
             self.addCleanup(patcher.stop)
-        bot.state.update(flatten_day=None, flatten_time=None, summary_day=None, news_down=False,
+        bot.state.update(kill=None, halted=False, flatten_day=None, flatten_time=None, summary_day=None, news_down=False,
                          scan_day=None, scanned=[], symbol_errors={})
         bot.db.last_activity.return_value = None
         bot.db.entry_risk.return_value = None

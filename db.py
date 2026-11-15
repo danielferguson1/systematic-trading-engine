@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS orders (ts TEXT, symbol TEXT, side TEXT, qty REAL, li
 CREATE TABLE IF NOT EXISTS fills (ts TEXT, symbol TEXT, side TEXT, qty REAL, price REAL, order_id TEXT, event TEXT);
 -- risk committed by each entry (qty x entry-to-stop), and refunds for the unfilled part of cancelled entries
 CREATE TABLE IF NOT EXISTS risk (ts TEXT, symbol TEXT, order_id TEXT, qty REAL, risk_usd REAL, note TEXT);
+-- state that must survive a restart: equity high-water mark, the day a kill switch fired
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 """
 
 
@@ -35,6 +37,17 @@ def log(table: str, **row):
     marks = ", ".join("?" * len(row))
     with closing(_connect()) as conn, conn:
         conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", list(row.values()))
+
+
+def get(k: str) -> str | None:
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT v FROM kv WHERE k = ?", (k,)).fetchone()
+    return row[0] if row else None
+
+
+def put(k: str, v) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (k, str(v)))
 
 
 def fills(since: str = ""):

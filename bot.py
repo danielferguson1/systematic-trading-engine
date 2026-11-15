@@ -119,6 +119,74 @@ def notify(msg: str):
         print(f"   (alert failed: {type(e).__name__})")  # str(e) would print the token-bearing URL
 
 
+# ---------- kill switches (whole account, every strategy) ----------
+
+def kill_switch(now) -> str | None:
+    """Checked at the top of every loop, before anything trades. Returns
+    'halt': HALT_FILE exists (made by hand, or written here when equity is KILL_DRAWDOWN_PCT below its high-water mark);
+    'day':  equity was KILL_DAILY_LOSS_PCT below yesterday's close at some point today (kept in trades.db, so a
+            recovery or a restart doesn't re-arm trading);
+    None:   trade.
+    An account read that makes no sense raises (retried in 60s): the bot never liquidates on it."""
+    if config.HALT_FILE.exists():
+        return "halt"
+    def read():
+        account = trading_client.get_account()
+        equity, last_equity = float(account.equity), float(account.last_equity)
+        if not (equity > 0 and last_equity > 0):   # also catches NaN
+            raise RuntimeError(f"account reads equity ${equity:,.2f}, yesterday ${last_equity:,.2f}: not acting on it")
+        return equity, last_equity
+    equity, last_equity = read()
+    peak = max(float(db.get("peak_equity") or 0), equity)
+    if equity <= peak * (1 - config.KILL_DRAWDOWN_PCT):
+        time.sleep(5)   # liquidating everything is one-way: a single bad read must not do it
+        equity, last_equity = read()
+    if equity <= peak * (1 - config.KILL_DRAWDOWN_PCT):
+        reason = (f"equity ${equity:,.2f} is {1 - equity / peak:.1%} below its high of ${peak:,.2f} "
+                  f"(limit {config.KILL_DRAWDOWN_PCT:.0%}), {now:%Y-%m-%d %H:%M}")
+        config.HALT_FILE.write_text(reason)
+        return "halt"
+    if peak == equity:
+        db.put("peak_equity", peak)
+    today = et(now).date().isoformat()
+    if db.get("kill_day") == today:
+        return "day"
+    if equity <= last_equity * (1 - config.KILL_DAILY_LOSS_PCT):
+        db.put("kill_day", today)
+        notify(f"[KILL] Daily loss kill switch: equity ${equity:,.2f} is {1 - equity / last_equity:.1%} below "
+               f"yesterday's close ${last_equity:,.2f} (limit {config.KILL_DAILY_LOSS_PCT:.0%}). Closing intraday "
+               f"positions; nothing that adds risk is placed until the next session. Swing exits still run.")
+        return "day"
+    return None
+
+
+def halt_account():
+    """Halted: cancel every order and close every position, swing and crypto included. Runs when the halt starts, then
+    again whenever a position is left with no order of its own working (a close Alpaca refused, a fill that arrived late).
+    Raises if a close is refused, so the main loop alerts and retries in 60s."""
+    first = not state["halted"]
+    if not first and not ({key(p.symbol) for p in trading_client.get_all_positions()}
+                          - {key(o.symbol) for o in open_orders()}):
+        return
+    db.put("peak_equity", 0)   # once a human deletes the file, the drawdown is measured from that day's equity
+    results = trading_client.close_all_positions(cancel_orders=True)
+    if first:
+        state["halted"] = True
+        why = config.HALT_FILE.read_text(errors="replace").strip() or "HALT file created by hand"
+        notify(f"[HALT] {why}. Every order cancelled, {len(results)} position(s) closing. Nothing trades until "
+               f"{config.HALT_FILE} is deleted.")
+    failed = [f"{r.symbol} (status {r.status})" for r in results if r.status != 200]
+    if failed:
+        raise RuntimeError(f"HALT: Alpaca refused to close {', '.join(failed)}. STILL HELD, check Alpaca now")
+
+
+def submit_entry(request):
+    """Every order that adds risk goes through here, so no entry path can get past a kill switch."""
+    if state["kill"]:
+        raise RuntimeError(f"kill switch on ({state['kill']}): entry in {request.symbol} refused")
+    return trading_client.submit_order(request)
+
+
 # ---------- fills (event-driven via websocket) ----------
 
 async def on_trade_update(data):
@@ -434,7 +502,7 @@ def orb_place(ctx):
         return
     if minutes >= config.ORB_PLACE_BY or prep.get("day") != today:
         state["orb_placed"] = today
-        notify(f"[ORB] No entries today: " + ("universe not ready" if prep.get("day") != today
+        notify("[ORB] No entries today: " + ("universe not ready" if prep.get("day") != today
                                               else f"bot wasn't running at 9:35 (now {now:%H:%M})"))
         return
     if ctx["loss_hit"]:
@@ -462,7 +530,7 @@ def orb_place(ctx):
     for p in fitting:
         side = OrderSide.BUY if p.side == "long" else OrderSide.SELL
         try:
-            order = trading_client.submit_order(StopOrderRequest(
+            order = submit_entry(StopOrderRequest(
                 symbol=p.symbol, qty=p.qty, side=side, time_in_force=TimeInForce.DAY, stop_price=p.trigger,
                 client_order_id=f"{ORB_ENTRY}{today:%Y%m%d}-{p.symbol}"))
         except Exception as e:
@@ -626,12 +694,15 @@ def swing_cycle(ctx):
         if s in busy:
             lines.append(f"{s}: an order is already open, left alone")
             continue
+        if qty > 0 and state["kill"]:
+            lines.append(f"{s}: buy of {qty:g} skipped, the daily loss kill switch is on")
+            continue
         side = OrderSide.BUY if qty > 0 else OrderSide.SELL
         try:
             if target[s] <= 0:
                 order = trading_client.close_position(s)   # the whole position, fractional part included
-            else:
-                order = trading_client.submit_order(MarketOrderRequest(
+            else:   # a sell only reduces risk: it is never held back by a kill switch
+                order = (submit_entry if qty > 0 else trading_client.submit_order)(MarketOrderRequest(
                     symbol=s, qty=abs(qty), side=side, time_in_force=TimeInForce.DAY,
                     client_order_id=f"{SWING_PREFIX}{today:%Y%m%d}-{s}-{uuid.uuid4().hex[:8]}"))
         except Exception as e:
@@ -705,7 +776,7 @@ def momentum_trade(sym: str, held: float, goal: int, price: float, today) -> lis
         held = 0
     if goal != held:
         qty, side = abs(goal - held), OrderSide.BUY if goal > held else OrderSide.SELL
-        order = trading_client.submit_order(MarketOrderRequest(
+        order = submit_entry(MarketOrderRequest(
             symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY,
             client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{uuid.uuid4().hex[:8]}"))
         db.log("orders", symbol=key(sym), side=side.value, qty=qty, limit_price=price, order_id=str(order.id),
@@ -721,7 +792,7 @@ def momentum_cycle(ctx):
     with them); its risk is the size and the trailing stops. The close-out flattens it; a position still open from an
     earlier session (the bot was off at the close-out) is closed before the first decision. Raises on missing or
     stale data, so the main loop retries in 60s while the check is still due."""
-    if config.STRATEGY != "momentum":
+    if config.STRATEGY != "momentum" or state["kill"]:   # daily kill: the main loop has closed the position
         return
     sym = config.MOMENTUM_SYMBOL
     now = et(ctx["now"])
@@ -787,6 +858,8 @@ def place_stop(symbol: str, qty: float, stop_price: float, side: OrderSide = Ord
                client_id: str | None = None):
     """Protective stop: SELL for a long, BUY for a short. Crypto only supports stop-limit, so its limit sits
     CRYPTO_STOP_LIMIT_GAP below."""
+    if state["kill"] == "halt":   # the position is being closed: a stop arriving after that would open a new one
+        raise RuntimeError(f"halted: stop for {symbol} not placed")
     if is_crypto(symbol):
         limit = strategy.round_to_increment(stop_price * (1 - config.CRYPTO_STOP_LIMIT_GAP), 0.01)
         req = StopLimitOrderRequest(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC,
@@ -900,7 +973,7 @@ def wait_for_order(order_id, seconds: float = 10) -> float:
     if order.status not in done:
         try:
             trading_client.cancel_order_by_id(order_id)
-        except Exception:
+        except Exception:  # noqa: S110
             pass  # it may have just filled; the re-read below tells us
         time.sleep(1)
         order = trading_client.get_order_by_id(order_id)
@@ -1043,7 +1116,7 @@ def commit_risk(symbol, order_id, qty, risk_usd, ctx):
 def enter_stock(symbol, qty, ask, row, ctx) -> str:
     stop, tp = strategy.bracket_prices(ask, row.atr_14)
     limit = round(ask, 2)
-    order = trading_client.submit_order(LimitOrderRequest(
+    order = submit_entry(LimitOrderRequest(
         symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.GTC,
         limit_price=limit, order_class=OrderClass.BRACKET,
         take_profit=TakeProfitRequest(limit_price=tp), stop_loss=StopLossRequest(stop_price=stop)))
@@ -1059,7 +1132,7 @@ def enter_stock(symbol, qty, ask, row, ctx) -> str:
 def enter_crypto(symbol, qty, ask, row, ctx) -> str:
     """Immediate-or-cancel limit at the ask (no stale orders), then a stop as soon as it fills."""
     limit = strategy.round_to_increment(ask, 0.01, up=True)
-    order = trading_client.submit_order(LimitOrderRequest(
+    order = submit_entry(LimitOrderRequest(
         symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.IOC, limit_price=limit))
     db.log("orders", symbol=key(symbol), side="buy", qty=qty, limit_price=limit,
            order_id=str(order.id), note="entry: crypto ioc")
@@ -1077,7 +1150,7 @@ def enter_crypto(symbol, qty, ask, row, ctx) -> str:
 
 # ---------- main cycle ----------
 
-state = {"loss_alert_day": None, "flatten_day": None, "flatten_time": None,
+state = {"kill": None, "halted": False, "loss_alert_day": None, "flatten_day": None, "flatten_time": None,
          "summary_day": None, "last_error": None, "news_down": False, "symbol_errors": {},
          "scan_day": None, "scanned": []}
 
@@ -1127,8 +1200,8 @@ def run_trading_cycle(clock, stocks: bool):
 
     account = trading_client.get_account()
     equity, last_equity = float(account.equity), float(account.last_equity)
-    loss_hit = equity <= last_equity * (1 - config.DAILY_LOSS_PCT)
-    if loss_hit and state["loss_alert_day"] != now.date():
+    loss_hit = bool(state["kill"]) or equity <= last_equity * (1 - config.DAILY_LOSS_PCT)
+    if loss_hit and not state["kill"] and state["loss_alert_day"] != now.date():
         state["loss_alert_day"] = now.date()
         exempt = [n for n, on in (("swing", config.SWING), ("momentum", config.STRATEGY == "momentum")) if on]
         notify(f"[RISK] Daily loss limit hit (equity ${equity:,.2f} vs ${last_equity:,.2f}). No new ORB, SMA/RSI or "
@@ -1197,11 +1270,9 @@ def report_symbol_error(symbol: str, error: Exception):
     notify(msg)
 
 
-def flatten_all_once(now):
-    """End-of-day close-out of intraday STOCK positions. Crypto and the swing ETFs are held overnight.
-    Marked done only after every close works."""
-    if state["flatten_day"] == now.date():
-        return
+def close_intraday() -> list:
+    """Cancel pending stock entries and close every intraday STOCK position. Crypto and the swing ETFs are kept.
+    Returns the symbols closed; raises if a close failed."""
     keep = swing_symbols()
     for o in open_orders():
         if (o.asset_class != AssetClass.CRYPTO and key(o.symbol) not in keep
@@ -1218,7 +1289,15 @@ def flatten_all_once(now):
         except Exception:
             failed.append(p.symbol)  # flatten() already alerted and re-placed the stop
     if failed:
-        raise RuntimeError(f"EOD close failed for {', '.join(failed)}")
+        raise RuntimeError(f"close failed for {', '.join(failed)}")
+    return closed
+
+
+def flatten_all_once(now):
+    """End-of-day close-out, once a day. Marked done only after every close works."""
+    if state["flatten_day"] == now.date():
+        return
+    closed = close_intraday()
     state["flatten_day"], state["flatten_time"] = now.date(), now
     msg = f"[EOD] Closed {', '.join(closed)} before the close." if closed else "[EOD] No intraday stock positions to close."
     (notify if closed else print)(msg)
@@ -1311,6 +1390,36 @@ def startup_banner() -> str:
     return f"=== Bot started (paper): {'; '.join(parts) or 'nothing enabled in config.py'} === Press 'q' or 's' to stop."
 
 
+def loop_once():
+    """One pass of the main loop. Anything it raises is alerted by main() and retried in 60s."""
+    clock = trading_client.get_clock()
+    now = clock.timestamp
+    kill = state["kill"] = kill_switch(now)   # first: if it raises, the last known switch stays on
+    if kill == "halt":
+        halt_account()
+        print(f"HALTED: nothing trades until {config.HALT_FILE} is deleted.")
+        return
+    if state["halted"]:
+        state["halted"] = False
+        notify("[HALT] lifted: the HALT file is gone, trading again.")
+    stocks = clock.is_open
+    closing = (clock.next_close - now).total_seconds() / 60 <= config.FLATTEN_MINUTES_BEFORE_CLOSE
+    if stocks and kill:   # daily kill: intraday positions go now, and on any later loop that finds one (an entry
+        closed = close_intraday()   # that filled while its cancel was on the way). Swing exits still run below
+        if closed:
+            notify(f"[KILL] Closed {', '.join(closed)}.")
+    if stocks and closing:
+        flatten_all_once(now)  # raises on failure -> retried in 60s
+        stocks = False
+    maybe_send_daily_summary(now)
+    orb_maybe_prepare(clock)  # once a day before the open; raises on failure -> retried in 60s
+
+    if stocks or crypto_symbols():
+        run_trading_cycle(clock, stocks)
+    if not clock.is_open:
+        print(f"Stock market closed. Next open {clock.next_open.astimezone():%Y-%m-%d %H:%M}.")
+
+
 def main():
     check_config()
     db.init()
@@ -1328,19 +1437,7 @@ def main():
         try:
             if key_pressed():
                 break
-            clock = trading_client.get_clock()
-            now = clock.timestamp
-            stocks = clock.is_open
-            if stocks and (clock.next_close - now).total_seconds() / 60 <= config.FLATTEN_MINUTES_BEFORE_CLOSE:
-                flatten_all_once(now)  # raises on failure -> retried in 60s
-                stocks = False
-            maybe_send_daily_summary(now)
-            orb_maybe_prepare(clock)  # once a day before the open; raises on failure -> retried in 60s
-
-            if stocks or crypto_symbols():
-                run_trading_cycle(clock, stocks)
-            if not clock.is_open:
-                print(f"Stock market closed. Next open {clock.next_open.astimezone():%Y-%m-%d %H:%M}.")
+            loop_once()
             state["last_error"] = None
             if sleep_with_key_listener(seconds_until_next_bar()):
                 break

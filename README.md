@@ -82,6 +82,21 @@ TELEGRAM_CHAT_ID=...
    trading days (start it any time before 10:00).
 4. `python report.py --period 1M` to check results.
 
+## Kill switches (the whole account, every strategy)
+
+Checked at the top of every loop, before anything trades. They are the only limits that apply to swing and day
+trading as well.
+
+| switch | fires when | what the bot does |
+|---|---|---|
+| daily loss | equity is `KILL_DAILY_LOSS_PCT` (3%) below yesterday's close | closes intraday stock positions at once, places nothing that adds risk until the next New York day. Swing exits still run. Stays on after a recovery or a restart (kept in `trades.db`) |
+| drawdown | equity is `KILL_DRAWDOWN_PCT` (20%) below its high-water mark (the worst backtested drawdown is -18.5%) | writes the file `HALT` next to `bot.py`, cancels every order, closes every position (swing included), places nothing |
+| manual | you create a file named `HALT` next to `bot.py` (`type nul > HALT`) | the same as the drawdown switch, within one loop (5 minutes at most) |
+
+To trade again after a halt, delete `HALT`. The drawdown is then measured from the equity on the day you delete it. A withdrawal
+lowers equity like a loss does: after one, expect the switches to fire, and delete `HALT` once you have checked.
+Every order that adds risk goes through one function (`submit_entry` in `bot.py`), which refuses while a switch is on.
+
 ## Day trading: intraday momentum (momentum.py), `STRATEGY = "momentum"`
 
 1. **Each morning**, from the last 14 sessions of 1-minute bars (consolidated tape, free once 15 minutes old): the
@@ -99,9 +114,10 @@ TELEGRAM_CHAT_ID=...
 
 - **Missed checks are skipped.** If the bot isn't running at a check (within 5 minutes of it), nothing happens until
   the next one. Stale or missing data raises an alert and is retried every minute while the check is still due.
-- **Exempt from the daily loss limit and risk budget.** It wasn't backtested with them, and the loss limit would
+- **Exempt from the 2% daily loss limit and risk budget.** It wasn't backtested with them, and the loss limit would
   often block it on its best days (big trend days). Its risk is the size and the trailing stops (band and VWAP),
-  which are checked only at the decision times, as in the paper. Its worst day in the backtest was -3.6%.
+  which are checked only at the decision times, as in the paper. Its worst day in the backtest was -3.6%. The
+  account kill switches above do apply.
 - **QQQ belongs to it.** The swing rules don't trade QQQ, and the bot refuses to start if `MOMENTUM_SYMBOL` is also a
   swing symbol.
 - **Pattern day trading.** Under the old FINRA pattern-day-trader rule, an account under $25k couldn't day trade this
@@ -122,8 +138,8 @@ TELEGRAM_CHAT_ID=...
    these positions. If the bot is off at 15:45, nothing changes that day; the next run trades to the targets.
 
 The bot owns the swing ETFs: it buys and sells them to its targets, including shares you bought by hand, and the
-intraday rules and the scanner never trade them. The daily loss limit, daily risk budget and position caps don't
-apply; total swing exposure is at most 100% of equity (no margin overnight). Turning `SWING` off means the next
+intraday rules and the scanner never trade them. The 2% daily loss limit, daily risk budget and position caps don't
+apply (the account kill switches do); total swing exposure is at most 100% of equity (no margin overnight). Turning `SWING` off means the next
 15:50 close-out sells them.
 
 ## Stocks in play (ORB): off, `STRATEGY = "orb"`

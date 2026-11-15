@@ -49,6 +49,14 @@ STOCK_COST_BPS = 2          # assumed spread + slippage per side (stocks are com
 CRYPTO_COST_BPS = 25        # Alpaca crypto taker fee per side (tier 1), before the spread
 MAX_COST_R = 0.25           # SMA/RSI and crypto: skip if the round trip costs more than 25% of the risk to the stop
 
+# Kill switches: the whole account, every strategy (swing and momentum included). Checked before anything trades.
+KILL_DAILY_LOSS_PCT = 0.03  # equity 3% below yesterday's close: intraday stock positions are closed at once and
+                            # nothing that adds risk is placed until the next New York day (swing exits still run)
+KILL_DRAWDOWN_PCT = 0.20    # equity 20% below its high-water mark (the worst backtested drawdown is -18.5%): the bot
+                            # writes HALT_FILE, cancels every order, closes every position and places nothing
+HALT_FILE = Path(__file__).with_name("HALT")    # exists = halted. Create it by hand for an emergency stop; delete
+                                                # it to trade again (the drawdown is then measured from that day)
+
 # Execution
 MAX_SPREAD_PCT = 0.002      # skip entry if bid/ask spread > 0.2%
 ENTRY_TIMEOUT_MIN = 10      # cancel unfilled entry orders after this long

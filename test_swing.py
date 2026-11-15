@@ -208,6 +208,26 @@ class SwingCycle(BotTestCase):
         self.assertEqual(sum(c.args == ("decisions",) for c in bot.db.log.call_args_list), 4)
         self.assertIn("SPY $160.00: trend in", self.notes[-1])
 
+    def test_daily_kill_switch_skips_buys_but_still_exits(self):
+        bot.state["kill"] = "day"
+        self.run_cycle()                                    # uptrend: would buy 437.5 SPY
+        self.client.submit_order.assert_not_called()
+        self.assertIn("SPY: buy of 437.5 skipped, the daily loss kill switch is on", self.notes[-1])
+        self.assertEqual(bot.state["swing_day"], TODAY)     # decided: not retried every minute
+        bot.state.update(swing_day=None, swing_tried=None)
+        self.closes = pd.DataFrame({s: history("down") for s in SYMS})
+        self.prices = {s: 140.0 for s in SYMS}
+        self.client.get_all_positions.return_value = [NS(symbol="SPY", qty="10.5")]
+        self.run_cycle()                                    # trend exit: a kill switch never holds back a sell
+        self.client.close_position.assert_called_once_with("SPY")
+
+    def test_daily_kill_switch_still_trims_an_oversized_position(self):
+        bot.state["kill"] = "day"
+        self.client.get_all_positions.return_value = [NS(symbol="SPY", qty="800")]   # target is 437.5
+        self.run_cycle()
+        req = self.client.submit_order.call_args.args[0]
+        self.assertEqual((req.symbol, req.side, req.qty), ("SPY", OrderSide.SELL, 362.5))
+
     def test_trend_exit_closes_the_whole_position(self):
         self.closes = pd.DataFrame({s: history("down") for s in SYMS})
         self.prices = {s: 140.0 for s in SYMS}

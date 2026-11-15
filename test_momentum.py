@@ -122,6 +122,12 @@ class Cycle(BotTestCase):
         self.cycle(AT_1000 + timedelta(minutes=12), held=100)  # between checks: nothing
         self.assertEqual(self.client.submit_order.call_count, 1)
 
+    def test_daily_kill_switch_stops_the_decisions(self):
+        bot.state["kill"] = "day"
+        self.cycle()   # would go long
+        self.client.submit_order.assert_not_called()
+        bot.data_client.get_stock_bars.assert_not_called()
+
     def test_exit_when_price_falls_back_under_vwap(self):
         self.state["done"].add(30)
         self.state["shares"] = 100
