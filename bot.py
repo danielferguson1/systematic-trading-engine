@@ -728,6 +728,10 @@ MOM_PREFIX = "mom-"   # client_order_id prefix
 _mom = {}             # today's session times, yesterday's close and noise area; rebuilt each session
 
 
+def is_mom(order) -> bool:
+    return (getattr(order, "client_order_id", None) or "").startswith(MOM_PREFIX)
+
+
 def momentum_prepare(now) -> dict:
     """Once a session: today's open and length, yesterday's close and the noise area from the last
     MOMENTUM_LOOKBACK sessions of 1-minute bars (consolidated tape, as backtested; free once 15 minutes old)."""
@@ -762,27 +766,76 @@ def momentum_prepare(now) -> dict:
 def momentum_trade(sym: str, held: float, goal: int, price: float, today) -> list[str]:
     """Market orders from `held` to `goal` shares. A flip goes in two steps, because Alpaca won't sell more than a
     long holds (or buy more than a short owes) in one order: the close must fill before the new side opens."""
-    if open_orders(sym):
+    orders = open_orders(sym)
+    if any(not getattr(o, "stop_price", None) for o in orders):
         raise RuntimeError(f"momentum: an order in {sym} is still open; not adding another")
     done = []
-    if held and (goal == 0 or (held > 0) != (goal > 0)):
-        order = trading_client.close_position(key(sym))   # the whole position, fractional part included
-        filled = wait_for_order(order.id)
-        db.log("orders", symbol=key(sym), side="sell" if held > 0 else "buy", qty=abs(held), limit_price=price,
-               order_id=str(order.id), note="momentum: exit")
-        if filled < abs(held) - 1e-9:
-            raise RuntimeError(f"momentum: closing {sym} filled {filled:g} of {abs(held):g}")
-        done.append(f"{'SELL' if held > 0 else 'BUY'} {abs(held):g} to close")
-        held = 0
-    if goal != held:
-        qty, side = abs(goal - held), OrderSide.BUY if goal > held else OrderSide.SELL
-        order = submit_entry(MarketOrderRequest(
-            symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY,
-            client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{uuid.uuid4().hex[:8]}"))
-        db.log("orders", symbol=key(sym), side=side.value, qty=qty, limit_price=price, order_id=str(order.id),
-               note=f"entry: momentum {'long' if goal > 0 else 'short'}")
-        done.append(f"{side.value.upper()} {qty:g}")
+    try:
+        if orders and not cancel_and_wait(sym, orders):   # the hard stop reserves the shares: it goes first
+            raise RuntimeError(f"momentum: the stop in {sym} is still open after its cancel")
+        if held and (goal == 0 or (held > 0) != (goal > 0)):
+            order = trading_client.close_position(key(sym))   # the whole position, fractional part included
+            filled = wait_for_order(order.id)
+            db.log("orders", symbol=key(sym), side="sell" if held > 0 else "buy", qty=abs(held), limit_price=price,
+                   order_id=str(order.id), note="momentum: exit")
+            if filled < abs(held) - 1e-9:
+                raise RuntimeError(f"momentum: closing {sym} filled {filled:g} of {abs(held):g}")
+            done.append(f"{'SELL' if held > 0 else 'BUY'} {abs(held):g} to close")
+            held = 0
+        if goal != held:
+            qty, side = abs(goal - held), OrderSide.BUY if goal > held else OrderSide.SELL
+            order = submit_entry(MarketOrderRequest(
+                symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY,
+                client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{uuid.uuid4().hex[:8]}"))
+            db.log("orders", symbol=key(sym), side=side.value, qty=qty, limit_price=price, order_id=str(order.id),
+                   note=f"entry: momentum {'long' if goal > 0 else 'short'}")
+            done.append(f"{side.value.upper()} {qty:g}")
+            wait_for_order(order.id)   # the stop below needs the fill
+    except Exception:
+        try:   # whatever is still held gets its stop back; the failed step, not this, is what gets reported
+            ensure_momentum_stop(sym)
+        except Exception as e:
+            notify(f"[!] {sym}: the hard stop could not be put back after a failed trade ({type(e).__name__}: {e}). "
+                   f"Retrying at the next scan.")
+        raise
+    ensure_momentum_stop(sym)
     return done
+
+
+def ensure_momentum_stop(sym: str) -> str:
+    """Keep one stop order at Alpaca for the whole momentum position, MOMENTUM_STOP_PCT from its average entry price:
+    its protection between decisions and when the bot is down (GTC, so it outlives a missed close-out). If the price
+    is already past the stop, closes the position instead. With no position, cancels any stop left behind (the
+    position was closed by hand, say): a stop order with nothing to protect would open a new position when hit."""
+    stops = [o for o in open_orders(sym) if getattr(o, "stop_price", None)]
+    try:
+        pos = trading_client.get_open_position(key(sym))
+    except APIError as e:
+        if e.status_code != 404:
+            raise
+        if stops and not cancel_and_wait(sym, stops):
+            raise RuntimeError(f"momentum: {sym} is flat but its old stop is still open after a cancel") from e
+        return "flat"
+    qty = float(pos.qty)
+    stop = momentum.stop_price(float(pos.avg_entry_price), qty)
+    if stop is None:
+        return "stop off"
+    exit_side = OrderSide.SELL if qty > 0 else OrderSide.BUY
+    if (len(stops) == 1 and stops[0].side == exit_side and abs(float(stops[0].qty) - abs(qty)) < 1e-9
+            and abs(float(stops[0].stop_price) - stop) < 0.005):
+        return "stop in place"
+    price = float(pos.current_price or pos.avg_entry_price)
+    if (qty > 0 and price <= stop) or (qty < 0 and price >= stop):
+        flatten(sym)
+        notify(f"[STOP] {sym}: ${price:,.2f} is already past the hard stop ${stop:,.2f}; closed {qty:g}.")
+        return "already past the stop: closed"
+    if not cancel_and_wait(sym, stops):
+        raise RuntimeError(f"momentum: old stop in {sym} still open after its cancel; not placing a second one")
+    place_stop(sym, abs(qty), stop, exit_side, client_id=f"{MOM_PREFIX}stop-{uuid.uuid4().hex[:12]}")
+    db.log("orders", symbol=key(sym), side=exit_side.value, qty=abs(qty), stop_price=stop,
+           note="momentum protective stop")
+    print(f"   {sym}: hard stop at ${stop:,.2f} for {abs(qty):g} (entry ${float(pos.avg_entry_price):,.2f})")
+    return f"placed stop {stop:.2f}"
 
 
 def momentum_cycle(ctx):
@@ -807,6 +860,7 @@ def momentum_cycle(ctx):
         return
     due = [m for m in checks if m <= minutes < m + 5 and m not in st["done"]]
     if not due:
+        ensure_momentum_stop(sym)   # every scan: after a restart, a rejected stop, a partial fill, a close by hand
         return
     m = due[-1]
     raw = data_client.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=TimeFrame.Minute,
@@ -839,6 +893,7 @@ def momentum_cycle(ctx):
     if goal == held:
         st["done"].add(m)
         print(f"-> {sym}: momentum {now:%H:%M} ${price:,.2f} {where}: hold {held:g}")
+        ensure_momentum_stop(sym)
         return
     done = momentum_trade(sym, held, goal, price, now.date())   # raises on a failure: retried while still due
     st["done"].add(m)
@@ -997,8 +1052,8 @@ def cancel_stale_entries(orders, now: datetime) -> list:
     """Cancel entry orders unfilled after ENTRY_TIMEOUT_MIN. Returns the entries still pending."""
     pending = []
     for o in orders:
-        if o.side != OrderSide.BUY:
-            continue
+        if o.side != OrderSide.BUY or (is_mom(o) and getattr(o, "stop_price", None)):
+            continue   # sells aren't entries, and neither is a momentum short's hard stop (a BUY)
         if is_orb(o):          # ORB entries wait for their trigger all day; the EOD close-out cancels them
             pending.append(o)
             continue
@@ -1274,15 +1329,20 @@ def close_intraday() -> list:
     """Cancel pending stock entries and close every intraday STOCK position. Crypto and the swing ETFs are kept.
     Returns the symbols closed; raises if a close failed."""
     keep = swing_symbols()
+    positions = [p for p in trading_client.get_all_positions()
+                 if p.asset_class != AssetClass.CRYPTO and key(p.symbol) not in keep]
+    held = {key(p.symbol) for p in positions}
     for o in open_orders():
-        if (o.asset_class != AssetClass.CRYPTO and key(o.symbol) not in keep
-                and (o.side == OrderSide.BUY or is_orb(o))):
+        if o.asset_class == AssetClass.CRYPTO or key(o.symbol) in keep:
+            continue
+        # a held momentum position's hard stop stays until flatten() below takes it (and can put it back if the
+        # close fails); one with no position left would open a new position when hit, so it goes like an entry
+        guarding = is_mom(o) and getattr(o, "stop_price", None) and key(o.symbol) in held
+        if (o.side == OrderSide.BUY or is_orb(o) or is_mom(o)) and not guarding:
             trading_client.cancel_order_by_id(o.id)  # pending stock entries (ORB shorts are sells)
             refund_unfilled_risk(o)  # crypto keeps trading tonight on the same daily budget
     failed, closed = [], []
-    for p in trading_client.get_all_positions():
-        if p.asset_class == AssetClass.CRYPTO or key(p.symbol) in keep:
-            continue
+    for p in positions:
         try:
             flatten(p.symbol)
             closed.append(p.symbol)

@@ -262,17 +262,33 @@ def load_minute_sessions(key_id, secret, symbol: str, start: str) -> list[tuple]
 
 
 def simulate_momentum(sessions: list[tuple], cost="alpaca", equity: float = START_EQUITY) -> pd.DataFrame:
-    """The bot's momentum rules on load_minute_sessions() output: decisions at momentum.check_minutes(), flat at the
-    close-out. cost: "alpaca" = $0.005 a share (half a 1-cent spread) + SEC fee 0.278 bps on sales, or bps per side.
+    """The bot's momentum rules on load_minute_sessions() output: decisions at momentum.check_minutes(), the hard
+    stop (MOMENTUM_STOP_PCT) on every 1-minute close in between, flat at the close-out. cost: "alpaca" = $0.005 a share (half a 1-cent spread) + SEC fee 0.278 bps on sales, or bps per side.
     Returns per session: equity before it, return, entries."""
     past, rows, prev = [], [], None
     for day, o, prices, vwaps, n in sessions:
         if prev is not None and len(past) >= config.MOMENTUM_LOOKBACK - 4:
             sig = momentum.sigma(past)
             size = momentum.shares(equity, o)
-            q, cash, fees, entries = 0, 0.0, 0.0, 0
+            q, cash, fees, entries, stop, seen = 0, 0.0, 0.0, 0, None, -1
+
+            def trade(dq, px):
+                nonlocal cash, fees
+                cash -= dq * px
+                if cost == "alpaca":
+                    fees += abs(dq) * 0.005 + max(-dq, 0) * px * 0.278e-4
+                else:
+                    fees += abs(dq) * px * cost / 1e4
+
             for m in momentum.check_minutes(n) + [None]:   # None = the close-out
                 k = n - 1 - config.FLATTEN_MINUTES_BEFORE_CLOSE if m is None else m - 1
+                if q and stop is not None:   # the stop order at the broker: out at the first 1-minute close past it
+                    seg = prices[seen + 1:k + 1]
+                    hit = np.flatnonzero(seg <= stop if q > 0 else seg >= stop)
+                    if len(hit):
+                        trade(-q, seg[hit[0]])
+                        q = 0
+                seen = k
                 if m is None:
                     want = 0
                 elif np.isnan(sig[k]):
@@ -281,14 +297,10 @@ def simulate_momentum(sessions: list[tuple], cost="alpaca", equity: float = STAR
                     upper, lower = momentum.bands(o, prev, sig[k])
                     want = momentum.target(prices[k], vwaps[k], upper, lower) * size
                 if want != q:
-                    dq, px = want - q, prices[k]
-                    cash -= dq * px
-                    if cost == "alpaca":
-                        fees += abs(dq) * 0.005 + max(-dq, 0) * px * 0.278e-4
-                    else:
-                        fees += abs(dq) * px * cost / 1e4
+                    trade(want - q, prices[k])
                     entries += want != 0
                     q = want
+                    stop = momentum.stop_price(prices[k], q) if q else None
             rows.append((day, equity, (cash - fees) / equity, entries))
             equity += cash - fees
         past = (past + [(o, prices)])[-config.MOMENTUM_LOOKBACK:]

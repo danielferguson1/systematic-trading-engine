@@ -112,6 +112,11 @@ Every order that adds risk goes through one function (`submit_entry` in `bot.py`
 5. **15:50**: the close-out closes it. If the bot was off then, the position left over is closed the next morning
    if the bot is running before 10:00; otherwise the first check trades it to that check's target.
 
+- **Hard stop at Alpaca.** Every position has one stop order on Alpaca's servers, `MOMENTUM_STOP_PCT` (3%) from its
+  average entry price, good till cancelled. It is there for a crash between two decisions and for when the bot, the
+  PC or the network is down; it is re-checked on every 5-minute scan and cancelled before the bot trades the
+  position itself. After a stop-out the next check can re-enter. It is in the backtest too (checked on every
+  1-minute close) and moves the result by about -0.1%/yr; an overnight gap fills at the open, not at the stop.
 - **Missed checks are skipped.** If the bot isn't running at a check (within 5 minutes of it), nothing happens until
   the next one. Stale or missing data raises an alert and is retried every minute while the check is still due.
 - **Exempt from the 2% daily loss limit and risk budget.** It wasn't backtested with them, and the loss limit would
@@ -205,8 +210,9 @@ Create a task that starts at logon (or before 9:30 ET on weekdays):
 - Settings tab: "If the task fails, restart every 5 minutes".
 
 Turn sleep off from 9:30 to 16:00 ET: the day-trading decisions, the swing decision and the 15:50 close-out all need
-the bot running. A day-trading position has no stop order on Alpaca's servers between decisions; if the PC sleeps
-through the close-out, it is held overnight and closed the next morning.
+the bot running. If the PC sleeps through the close-out, the day-trading position is held overnight with only its
+3% hard stop at Alpaca (which a gap at the open can jump), and closed the next morning. Swing positions have no
+stop at Alpaca, and the kill switches only work while the bot runs.
 
 ## Bitcoin (BTC/USD): off, `TRADE_CRYPTO = True`
 

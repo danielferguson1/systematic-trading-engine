@@ -274,6 +274,13 @@ class StaleEntries(BotTestCase):
         self.assertEqual(bot.cancel_stale_entries([old, unknown], now), [unknown])
         self.client.cancel_order_by_id.assert_called_once_with("a")
 
+    def test_a_momentum_shorts_hard_stop_is_not_an_entry(self):
+        now = datetime(2026, 11, 6, 15, tzinfo=timezone.utc)
+        stop = NS(id="s", symbol="QQQ", side=OrderSide.BUY, client_order_id="mom-stop-abc", stop_price="510",
+                  submitted_at=now - timedelta(hours=2), created_at=None)
+        self.assertEqual(bot.cancel_stale_entries([stop], now), [])   # neither cancelled nor counted as pending
+        self.client.cancel_order_by_id.assert_not_called()
+
 
 MARKET = datetime(2026, 11, 6, 15, 0, 10, tzinfo=timezone.utc)  # Friday 10:00 ET
 QUOTE = NS(bid_price="99.95", ask_price="100.00")

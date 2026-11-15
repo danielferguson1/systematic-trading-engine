@@ -9,7 +9,8 @@ off and were shown to have no edge; they are audited only where they share code 
 Verification gate for every iteration (no CI exists yet):
 - `python -m unittest` (baseline before the audit: 129 tests, all pass)
 - `ruff check --select F,E9,B,S110,S113` clean on the files touched
-- `mypy --ignore-missing-imports` error count does not grow (baseline: 73, almost all the SDK's `Order | dict` unions)
+- `mypy --ignore-missing-imports --disable-error-code union-attr` error count does not grow (baseline: 23). The
+  SDK types every return as `Model | dict`, which adds ~50 `union-attr` reports that say nothing about this code.
 
 ## Current investment verdict: NO-GO
 
@@ -31,12 +32,12 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | # | Sev | Area | Shortcoming | Status |
 |---|---|---|---|---|
 | 1 | CRITICAL | Risk | No account-level kill switch. `DAILY_LOSS_PCT` only blocks ORB/SMA/crypto entries; momentum and swing (the only live strategies) ignore it. No max-drawdown stop, no manual emergency stop. | **fixed, iteration 1** |
-| 2 | CRITICAL | Risk | Momentum holds up to 100% of equity in QQQ with no stop order at the broker; its exits are checked every 30 minutes by the bot only. Bot down = unprotected position, held overnight if the close-out is missed. | open |
+| 2 | CRITICAL | Risk | Momentum holds up to 100% of equity in QQQ with no stop order at the broker; its exits are checked every 30 minutes by the bot only. Bot down = unprotected position, held overnight if the close-out is missed. | **fixed, iteration 2** |
 | 3 | HIGH | Execution | Alpaca SDK calls have no HTTP timeout (`alpaca/common/rest.py` passes none to `requests`). A stalled connection blocks the single-threaded loop forever: no decisions, no close-out, no alert. No retry on connection errors either (the SDK retries only 429/504). | open |
 | 4 | HIGH | Risk | No cap on gross exposure or check of buying power. Swing (up to 100%) plus momentum (100%) is 2x by design; nothing enforces even that, and an order size is never sanity-checked against equity before it is sent. | open |
 | 5 | HIGH | Execution | Entry orders use random `client_order_id`s. A submit that times out after Alpaca accepted it can be sent twice within the retry window; nothing at the broker rejects the duplicate. | open |
 | 6 | HIGH | Observability | No heartbeat: if the process dies or hangs, nothing tells the operator (Telegram only reports a clean stop). No log file, console output only. The fill websocket can die silently. | open |
-| 7 | MEDIUM | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. | open |
+| 7 | MEDIUM | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. Replay in iteration 2: break-even is ~2.7 bps a side; each extra 1 bps costs ~4.5%/yr. Raised to **HIGH**. | open |
 | 8 | MEDIUM | Quality | No CI, no lint or type-check config; 73 mypy errors and broad `except Exception` blocks unreviewed. | open |
 | 9 | MEDIUM | Strategy | Momentum on QQQ was picked after the same rules faded on SPY and lost on IWM (selection bias, stated in the README). Out-of-sample record 2.5 years. Swing and momentum were backtested "together" but the live paper record is one week. Not fixable in code: needs a paper track record and a staged capital plan with stop conditions. | open |
 | 10 | LOW | Ops | Windows-only (`msvcrt`), runs on a desktop inside OneDrive (SQLite file is cloud-synced; sleep kills the bot). | open |
@@ -73,23 +74,69 @@ Not verified: behaviour against the real Alpaca API (whether closes sent after h
 Re-score: still **NO-GO**. Shortcoming 2 is critical and open: the largest position the bot takes has no stop at
 the broker.
 
+### Iteration 2 (2026-11-15): hard stop at the broker for the momentum position. Shortcoming 2 fixed.
+
+What changed (`bot.py`, `momentum.py`, `backtest.py`, `config.py`, `README.md`):
+- `ensure_momentum_stop()` keeps exactly one GTC stop order at Alpaca for the whole position, `MOMENTUM_STOP_PCT`
+  (3%) from the average entry price. It runs on every 5-minute scan and after every trade. A stop on the wrong
+  side, for the wrong quantity or at an old price is replaced. If the price is already past the stop the position
+  is closed. With no position, a stop left behind is cancelled (it would open a new position when hit).
+- `momentum_trade()` cancels the stop before it closes or flips, waits for the entry fill, then places the new
+  stop. If a step fails, the stop is put back in the same pass, and the failed step is what gets reported.
+- The stale-entry sweep and the close-out no longer treat a short's stop (a BUY order) as a pending entry.
+- The same stop is in `backtest.simulate_momentum`, checked on every 1-minute close between decisions.
+
+Evidence for the distance (replayed offline on the 2016-2026 QQQ 1-minute bars cached by the earlier research):
+
+| hard stop | return/yr, all | return/yr, after publication | max drawdown |
+|---|---|---|---|
+| none | +10.6% | +10.1% | -8.3% |
+| 1% | +10.5% | +9.2% | -8.3% |
+| 2% | +10.3% | +10.0% | -9.6% |
+| **3%** | **+10.5%** | **+10.1%** | **-8.3%** |
+
+The stop does not improve the backtest and is not meant to: differences are noise. 3% was chosen because it leaves
+the tested result where it was and caps the loss on one position when the bot is down. The README's +12.1%/yr
+(from 2016-10) reproduces as +11.9% without and +11.8% with the stop.
+
+New finding from the same replay, added to shortcoming 7: the strategy breaks even at about 2.7 bps of cost per
+side. The backtest assumes about 0.1 bps (half a cent on a ~$500 share).
+
+| cost per side | return/yr, all | after publication |
+|---|---|---|
+| Alpaca model (~0.1 bps) | +10.5% | +10.1% |
+| 0.5 bps | +9.8% | +8.8% |
+| 1 bps | +7.5% | +6.5% |
+| 2 bps | +3.0% | +2.2% |
+| 3 bps | -1.4% | -2.1% |
+
+Verified: 165 tests pass (13 new), including long and short stops, quantity and price changes, flip, failed exit,
+orphaned stop, wrong-side stop, a flash crash between two checks in the backtest. Lint gate clean, type gate 23.
+
+Independent review (ECC `code-reviewer`): 1 high (a stop left behind after the position was closed elsewhere
+could open a new position), 3 medium, 3 low. All fixed and tested in this iteration.
+
+Known limits: the backtest checks 1-minute closes, the real stop also triggers on a spike inside a minute. A gap
+at the open fills at the open, not at the stop. Swing positions still have no stop at the broker (by design: the
+published rules have none, and they are unlevered index ETFs).
+
+Not verified: against the real Alpaca API (order replacement timing, GTC stop behaviour overnight).
+
+Re-score: **NO-GO**, but no critical item is open. Four high items remain; the next one can freeze the bot.
+
 ## Next self-generated prompt
 
-**Iteration 2: broker-side protective stop for the momentum position (shortcoming 2).**
+**Iteration 3: HTTP timeouts and retries for every Alpaca call (shortcoming 3).**
 
-A momentum position is up to 100% of equity in QQQ, and today its only exits are the bot's own checks every 30
-minutes. Put a hard stop order at Alpaca for it, so the position is protected when the bot, the PC or the network
-is down:
+The alpaca-py SDK (0.45.0, `alpaca/common/rest.py`) calls `requests` with no timeout. One stalled connection
+blocks the single-threaded loop for ever: no decisions, no close-out, no kill switch, no alert. Fix it at the
+transport, once, for all five clients:
 
-1. After every momentum entry fills, and on every scan while a momentum position is held, make sure one GTC stop
-   order covers exactly the held quantity on the right side, at `MOMENTUM_STOP_PCT` from the average entry price
-   (GTC so it survives a missed close-out overnight). If the price is already past the stop, close instead.
-2. Before the bot trades the position itself (exit, flip, resize), cancel the stop and wait for the cancel; if the
-   trade then fails, the next pass (60s) puts the stop back.
-3. Put the same stop in `backtest.simulate_momentum` (checked on every 1-minute close between decisions), so the
-   backtest and the bot still run the same rules, and re-run the backtest to choose the distance: wide enough that
-   it changes the tested result little, tight enough to cap a single-position loss.
-4. Tests: stop placed after entry with the right side, quantity and price (long and short); replaced after a
-   partial fill changes the quantity; not duplicated on later scans; cancelled before an exit and before a flip;
-   restored after a failed exit; price already through the stop closes the position; bot restart with a position
-   and no stop places one; backtest stop-out on a flash crash between two checks.
+1. Mount an HTTP adapter on each client's session that gives every request a (connect, read) timeout from
+   `config.HTTP_TIMEOUT`.
+2. Retry safely at the same layer: connection errors for any method (the request never reached Alpaca), read
+   errors for GET only. Never retry a POST after a read error: the order may have been accepted.
+3. Fail loudly at import if a future SDK version no longer has the session the adapter needs.
+4. Tests: a request without a timeout gets the default; an explicit timeout is kept; all five clients have the
+   adapter on https; the retry policy does not retry POST on a read error; a timeout inside the trading loop is
+   reported by the main loop and retried, with the kill switch state kept.

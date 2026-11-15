@@ -13,7 +13,8 @@ import momentum
 from backtest import simulate_momentum
 from test_bot import BotTestCase, bot, make_ctx  # sets dummy keys before importing bot
 from alpaca.trading.enums import AssetClass, OrderSide, OrderStatus, TimeInForce
-from alpaca.trading.requests import MarketOrderRequest
+from alpaca.common.exceptions import APIError
+from alpaca.trading.requests import MarketOrderRequest, StopOrderRequest
 
 NY = "America/New_York"
 OPEN = pd.Timestamp("2026-11-06 09:30", tz=NY)   # a Friday; EST, so 14:30 UTC
@@ -81,8 +82,26 @@ class Backtest(unittest.TestCase):
         self.assertAlmostEqual((day.ret - costly.ret) * 100_000, 2 * n * 0.005 + n * rise[379] * 0.278e-4, places=6)
 
 
+    def test_hard_stop_takes_a_flash_crash_between_two_checks(self):
+        flat = np.full(390, 100.2)
+        sessions = [(date(2026, 10, d), 100.0, flat, flat, 390) for d in range(19, 31) if date(2026, 10, d).weekday() < 5]
+        px = 100.2 + 2.0 * np.arange(1, 391) / 390       # long at 10:30 (minute 59) as in test_trend_day ...
+        px[70:80] = 90.0                                  # ... then -10% at 10:41 and back by 10:51
+        sessions.append((date(2026, 11, 2), 100.2, px, np.cumsum(px) / np.arange(1, 391), 390))
+        n = int(100_000 / 100.2)
+        stopped = simulate_momentum(sessions, cost=0.0, equity=100_000).loc[pd.Timestamp("2026-11-02")]
+        # out at the first 1-minute close past the stop (90.0, below it: a gap is not filled at the stop price);
+        # back in at 11:00, where the price is above the band and VWAP again
+        self.assertAlmostEqual(stopped.ret * 100_000, n * (90.0 - px[59]) + n * (px[379] - px[89]), places=6)
+        self.assertEqual(stopped.entries, 2)
+        with mock.patch.object(config, "MOMENTUM_STOP_PCT", 0):   # no stop: the checks never see the crash
+            held = simulate_momentum(sessions, cost=0.0, equity=100_000).loc[pd.Timestamp("2026-11-02")]
+        self.assertAlmostEqual(held.ret * 100_000, n * (px[379] - px[59]), places=6)
+
+
 TODAY = date(2026, 11, 6)
-AT_1000 = datetime(2026, 11, 6, 15, 0, 10, tzinfo=timezone.utc)     # 10:00:10 ET
+FLAT = APIError("position does not exist", http_error=NS(response=NS(status_code=404)))
+AT_1000 =datetime(2026, 11, 6, 15, 0, 10, tzinfo=timezone.utc)     # 10:00:10 ET
 
 
 class Cycle(BotTestCase):
@@ -104,6 +123,116 @@ class Cycle(BotTestCase):
         self.client.submit_order.side_effect = lambda req: NS(id=f"o-{req.side.value}")
         self.client.close_position.return_value = NS(id="close-1")
         self.client.get_order_by_id.return_value = NS(status=OrderStatus.FILLED, filled_qty="100")
+        self.client.get_open_position.side_effect = FLAT   # Alpaca's view after the trade; see position()
+
+    def position(self, qty, entry=101.0, price=None):
+        self.client.get_open_position.side_effect = None
+        self.client.get_open_position.return_value = NS(qty=str(qty), avg_entry_price=str(entry),
+                                                        current_price=str(price or entry))
+
+    def stop_requests(self):
+        return [c.args[0] for c in self.client.submit_order.call_args_list if isinstance(c.args[0], StopOrderRequest)]
+
+    def test_hard_stop_goes_in_after_a_long_entry(self):
+        self.position(100)
+        self.cycle()
+        entry, stop = (c.args[0] for c in self.client.submit_order.call_args_list)
+        self.assertIsInstance(entry, MarketOrderRequest)
+        self.client.get_order_by_id.assert_called_with("o-buy")   # waited for the fill: the stop needs the position
+        self.assertEqual((stop.symbol, stop.side, stop.qty, stop.stop_price, stop.time_in_force),
+                         ("QQQ", OrderSide.SELL, 100, 97.97, TimeInForce.GTC))   # 3% under the 101.00 fill
+        self.assertTrue(stop.client_order_id.startswith("mom-stop-"))
+        self.assertIn(30, self.state["done"])
+
+    def test_hard_stop_for_a_short_is_a_buy_above_the_entry(self):
+        self.position(-100, entry=99.0)
+        self.cycle(AT_1000 + timedelta(minutes=12), held=-100)   # between checks, e.g. after a restart: no stop yet
+        stop, = self.stop_requests()
+        self.assertEqual((stop.side, stop.qty, stop.stop_price), (OrderSide.BUY, 100, 101.97))
+
+    def test_hard_stop_is_not_duplicated_and_follows_the_quantity(self):
+        self.position(100)
+        working = NS(symbol="QQQ", id="s1", side=OrderSide.SELL, stop_price="97.97", qty="100")
+        self.client.get_orders.return_value = [working]
+        self.cycle(AT_1000 + timedelta(minutes=12), held=100)
+        self.assertEqual(self.stop_requests(), [])
+        working.qty = "60"                                        # the position grew: one stop for all of it
+        self.client.get_orders.side_effect = [[working], []]      # found, then gone after its cancel
+        self.cycle(AT_1000 + timedelta(minutes=17), held=100)
+        self.client.cancel_order_by_id.assert_called_once_with("s1")
+        self.assertEqual([r.qty for r in self.stop_requests()], [100])
+
+    def test_price_already_past_the_stop_closes_instead(self):
+        self.position(100, entry=101.0, price=97.5)
+        with mock.patch.object(bot, "flatten") as flat:
+            self.cycle(AT_1000 + timedelta(minutes=12), held=100)
+        flat.assert_called_once_with("QQQ")
+        self.assertEqual(self.stop_requests(), [])
+        self.assertIn("already past the hard stop $97.97", self.notes[-1])
+
+    def test_exit_cancels_the_stop_first_and_a_failed_exit_puts_it_back(self):
+        self.state["done"].add(30)
+        self.state["shares"] = 100
+        self.today = minute_bars(np.r_[np.linspace(100.0, 101.0, 30), np.linspace(101.0, 100.3, 30)], symbol="QQQ")
+        working = NS(symbol="QQQ", id="s1", side=OrderSide.SELL, stop_price="97.97", qty="100")
+        self.client.get_orders.side_effect = [[working], [], [], []]   # trade's check, after the cancel, then ensure
+        self.client.close_position.side_effect = RuntimeError("Alpaca 500")
+        self.position(100)                                             # still held: the close failed
+        with self.assertRaisesRegex(RuntimeError, "Alpaca 500"):
+            self.cycle(AT_1000 + timedelta(minutes=30), held=100)
+        names = [c[0] for c in self.client.mock_calls]
+        self.assertLess(names.index("cancel_order_by_id"), names.index("close_position"))
+        self.assertEqual([r.stop_price for r in self.stop_requests()], [97.97])   # protected again within the pass
+        self.assertNotIn(60, self.state["done"])                       # the exit is retried in 60s
+
+    def test_flip_cancels_the_old_stop_and_protects_the_new_side(self):
+        self.state["done"].add(30)
+        self.state["shares"] = 100
+        self.today = minute_bars(np.r_[np.linspace(100.0, 101.0, 30), np.linspace(101.0, 99.0, 30)], symbol="QQQ")
+        working = NS(symbol="QQQ", id="s1", side=OrderSide.SELL, stop_price="97.97", qty="100")
+        self.client.get_orders.side_effect = [[working], [], [], []]
+        self.position(-100, entry=99.0)                                # Alpaca's view once both orders have filled
+        self.cycle(AT_1000 + timedelta(minutes=30), held=100)
+        names = [c[0] for c in self.client.mock_calls]
+        self.assertLess(names.index("cancel_order_by_id"), names.index("close_position"))
+        self.assertLess(names.index("close_position"), names.index("submit_order"))
+        stop, = self.stop_requests()
+        self.assertEqual((stop.side, stop.qty, stop.stop_price), (OrderSide.BUY, 100, 101.97))
+
+    def test_a_stop_left_behind_with_no_position_is_cancelled(self):
+        orphan = NS(symbol="QQQ", id="s1", side=OrderSide.SELL, stop_price="97.97", qty="100")
+        self.client.get_orders.side_effect = [[orphan], []]            # e.g. the position was closed by hand
+        self.cycle(AT_1000 + timedelta(minutes=12))                    # flat: hit, it would open a short
+        self.client.cancel_order_by_id.assert_called_once_with("s1")
+        self.client.submit_order.assert_not_called()
+
+    def test_a_stop_on_the_wrong_side_or_at_an_old_price_is_replaced(self):
+        for held, entry, old, want in ((-100, 99.0, NS(side=OrderSide.SELL, stop_price="97.97"), 101.97),
+                                       (100, 102.0, NS(side=OrderSide.SELL, stop_price="97.97"), 98.94)):
+            self.client.reset_mock()
+            old.symbol, old.id, old.qty = "QQQ", "s1", "100"
+            self.client.get_orders.side_effect = [[old], []]
+            self.position(held, entry=entry)
+            self.cycle(AT_1000 + timedelta(minutes=12), held=held)
+            self.client.cancel_order_by_id.assert_called_once_with("s1")
+            self.assertEqual([r.stop_price for r in self.stop_requests()], [want])
+
+    def test_a_failed_stop_restore_does_not_hide_the_failed_trade(self):
+        self.state["done"].add(30)
+        self.state["shares"] = 100
+        self.today = minute_bars(np.r_[np.linspace(100.0, 101.0, 30), np.linspace(101.0, 100.3, 30)], symbol="QQQ")
+        self.client.close_position.side_effect = RuntimeError("Alpaca 500")
+        self.client.get_open_position.side_effect = RuntimeError("Alpaca 503")
+        with self.assertRaisesRegex(RuntimeError, "Alpaca 500"):       # the main loop reports the failed exit ...
+            self.cycle(AT_1000 + timedelta(minutes=30), held=100)
+        self.assertIn("hard stop could not be put back after a failed trade (RuntimeError: Alpaca 503)",
+                      self.notes[-1])                                  # ... and the stop problem has its own alert
+
+    def test_stop_off_places_nothing(self):
+        self.position(100)
+        with mock.patch.object(config, "MOMENTUM_STOP_PCT", 0):
+            self.cycle()
+        self.assertEqual(self.stop_requests(), [])
 
     def cycle(self, now=AT_1000, held=0):
         positions = {"QQQ": NS(symbol="QQQ", qty=str(held))} if held else {}
@@ -143,7 +272,7 @@ class Cycle(BotTestCase):
         self.today = minute_bars(np.r_[np.linspace(100.0, 101.0, 30), np.linspace(101.0, 99.0, 30)], symbol="QQQ")
         self.cycle(AT_1000 + timedelta(minutes=30), held=100)  # 99.0 under the lower band 99.8 and VWAP
         self.client.close_position.assert_called_once_with("QQQ")
-        self.client.get_order_by_id.assert_called_with("close-1")   # waited for the close to fill
+        self.client.get_order_by_id.assert_any_call("close-1")   # waited for the close to fill
         req = self.client.submit_order.call_args.args[0]
         self.assertEqual((req.side, req.qty), (OrderSide.SELL, 100))
         self.assertIn("-> short 100 (SELL 100 to close, SELL 100)", self.notes[-1])
@@ -242,6 +371,25 @@ class Wiring(BotTestCase):
         with mock.patch.object(bot, "flatten") as flat:
             bot.flatten_all_once(AT_1000 + timedelta(hours=5, minutes=50))
         flat.assert_called_once_with("QQQ")
+
+    def test_close_out_leaves_a_held_shorts_stop_to_flatten_and_cancels_orphans(self):
+        def order(i, symbol, side, cid, stop="510"):
+            return NS(id=i, symbol=symbol, side=side, client_order_id=cid, stop_price=stop,
+                      asset_class=AssetClass.US_EQUITY)
+        self.client.get_all_positions.return_value = [NS(symbol="QQQ", asset_class=AssetClass.US_EQUITY)]
+        self.client.get_orders.return_value = [
+            order("guard", "QQQ", OrderSide.BUY, "mom-stop-1"),             # the held short's hard stop: stays
+            order("stuck", "QQQ", OrderSide.BUY, "mom-20261106-ab", None),  # an entry that never filled: goes
+            order("swing", "SPY", OrderSide.SELL, "swg-1", None)]           # swing's own order: not touched
+        with mock.patch.object(bot, "flatten") as flat:
+            self.assertEqual(bot.close_intraday(), ["QQQ"])
+        flat.assert_called_once_with("QQQ")                                 # cancels "guard" itself, then closes
+        self.client.cancel_order_by_id.assert_called_once_with("stuck")
+        self.client.reset_mock()
+        self.client.get_all_positions.return_value = []                     # flat: the same stop is now an orphan
+        self.client.get_orders.return_value = [order("guard", "QQQ", OrderSide.SELL, "mom-stop-1")]
+        self.assertEqual(bot.close_intraday(), [])
+        self.client.cancel_order_by_id.assert_called_once_with("guard")
 
 
 class AllModeCosts(unittest.TestCase):

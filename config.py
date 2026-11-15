@@ -109,6 +109,11 @@ MOMENTUM_SIZE = 1.0             # position = this x yesterday's equity / today's
                                 # 4x borrowed; 1x is tested above). Whole shares: short sales can't be fractional
 MOMENTUM_LOOKBACK = 14          # sessions averaged for the noise area (the paper's)
 MOMENTUM_CHECK_MINUTES = 30     # decide every 30 minutes from 10:00 (HH:00 and HH:30), the last one 15:30
+MOMENTUM_STOP_PCT = 0.03        # hard stop order at Alpaca, this far from the entry price: protects the position
+                                # between decisions and when the bot is down. 0 = none. Backtested: it moves the
+                                # result by -0.1%/yr at 3% (1% to 3% are all within 0.3%/yr of no stop), so the
+                                # distance is set by the loss it caps, not by the return. The backtest checks
+                                # 1-minute closes; the real order also triggers on a spike inside a minute
 ORB_TOP = 20                    # stocks in play per day, by relative opening volume
 ORB_SIDES = ("long", "short")   # long if the 9:30 bar closed up (buy stop above its high), short if down
 ORB_STOP_ATR = 0.10             # protective stop distance in 14-day daily ATRs (the paper's)
