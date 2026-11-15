@@ -22,6 +22,8 @@ import msvcrt
 import pandas as pd
 import requests
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
 from alpaca.data.enums import Adjustment, DataFeed, MostActivesBy
@@ -58,6 +60,25 @@ crypto_client = CryptoHistoricalDataClient(API_KEY, SECRET_KEY)
 news_client = NewsClient(API_KEY, SECRET_KEY)
 screener_client = ScreenerClient(API_KEY, SECRET_KEY)
 NY = "America/New_York"
+
+
+class _Timeout(HTTPAdapter):
+    """alpaca-py sends its requests with no timeout, so one stalled connection would freeze the whole bot: no
+    decisions, no close-out, no kill switch, no alert. Every Alpaca call gets a timeout here."""
+
+    def send(self, request, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = config.HTTP_TIMEOUT
+        return super().send(request, **kwargs)
+
+
+# A request that never reached Alpaca (connection error) is retried whatever it is. One that was sent and got no
+# reply is retried only if it is a GET: an order that timed out may have been accepted. 429 and 504 replies are
+# retried by the SDK itself.
+_RETRY = Retry(total=3, connect=3, read=2, status=0, other=0, allowed_methods=frozenset({"GET"}), backoff_factor=0.5)
+for _client in (trading_client, data_client, crypto_client, news_client, screener_client):
+    _client._session.mount("https://", _Timeout(max_retries=_RETRY))   # an AttributeError here means the SDK
+    # changed: stop rather than trade without timeouts
 
 
 # ---------- symbols ----------

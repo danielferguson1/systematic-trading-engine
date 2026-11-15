@@ -33,7 +33,7 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 |---|---|---|---|---|
 | 1 | CRITICAL | Risk | No account-level kill switch. `DAILY_LOSS_PCT` only blocks ORB/SMA/crypto entries; momentum and swing (the only live strategies) ignore it. No max-drawdown stop, no manual emergency stop. | **fixed, iteration 1** |
 | 2 | CRITICAL | Risk | Momentum holds up to 100% of equity in QQQ with no stop order at the broker; its exits are checked every 30 minutes by the bot only. Bot down = unprotected position, held overnight if the close-out is missed. | **fixed, iteration 2** |
-| 3 | HIGH | Execution | Alpaca SDK calls have no HTTP timeout (`alpaca/common/rest.py` passes none to `requests`). A stalled connection blocks the single-threaded loop forever: no decisions, no close-out, no alert. No retry on connection errors either (the SDK retries only 429/504). | open |
+| 3 | HIGH | Execution | Alpaca SDK calls have no HTTP timeout (`alpaca/common/rest.py` passes none to `requests`). A stalled connection blocks the single-threaded loop forever: no decisions, no close-out, no alert. No retry on connection errors either (the SDK retries only 429/504). | **fixed, iteration 3** |
 | 4 | HIGH | Risk | No cap on gross exposure or check of buying power. Swing (up to 100%) plus momentum (100%) is 2x by design; nothing enforces even that, and an order size is never sanity-checked against equity before it is sent. | open |
 | 5 | HIGH | Execution | Entry orders use random `client_order_id`s. A submit that times out after Alpaca accepted it can be sent twice within the retry window; nothing at the broker rejects the duplicate. | open |
 | 6 | HIGH | Observability | No heartbeat: if the process dies or hangs, nothing tells the operator (Telegram only reports a clean stop). No log file, console output only. The fill websocket can die silently. | open |
@@ -124,19 +124,39 @@ Not verified: against the real Alpaca API (order replacement timing, GTC stop be
 
 Re-score: **NO-GO**, but no critical item is open. Four high items remain; the next one can freeze the bot.
 
+### Iteration 3 (2026-11-15): HTTP timeouts and safe retries. Shortcoming 3 fixed.
+
+What changed (`bot.py`, `config.py`):
+- `_Timeout`, an HTTP adapter mounted on the session of all five Alpaca clients, gives every request a
+  (connect 5s, read 30s) timeout (`HTTP_TIMEOUT`). A hung call now raises, the main loop alerts and retries in 60s.
+- Retry policy at the same layer: a request that never reached Alpaca is retried for any method; one that was sent
+  and got no reply is retried only for GET. An order, close or cancel is never re-sent blind.
+- The mount uses the SDK's private `_session`. If a future SDK drops it, the bot fails at import, and a test fails.
+
+Verified: 170 tests pass (5 new). One test runs a real local server that accepts connections and never answers:
+the POST raises `ReadTimeout` in 0.3s and was sent once. Another drives `main()` through two timeouts: one alert,
+60s retries, loop alive. Lint and type gates unchanged.
+
+Found while reading the SDK, moved to shortcoming 5: the SDK itself re-sends any request, POST included, on a 504
+reply. An order without a `client_order_id` can therefore be placed twice by the SDK.
+
+Not verified: against the real Alpaca API.
+
+Re-score: **NO-GO**. No critical item open; exposure cap, duplicate orders, heartbeat and slippage remain high.
+
 ## Next self-generated prompt
 
-**Iteration 3: HTTP timeouts and retries for every Alpaca call (shortcoming 3).**
+**Iteration 4: gross exposure cap and order size check at the chokepoint (shortcoming 4).**
 
-The alpaca-py SDK (0.45.0, `alpaca/common/rest.py`) calls `requests` with no timeout. One stalled connection
-blocks the single-threaded loop for ever: no decisions, no close-out, no kill switch, no alert. Fix it at the
-transport, once, for all five clients:
+Swing (up to 100% of equity) plus momentum (100%) is 2x by design, and nothing enforces it. A bug in sizing, a
+stale equity figure or a hand-opened position can push the account past what was backtested, and Alpaca will
+lend up to 4x intraday. Enforce the limit where every entry already passes:
 
-1. Mount an HTTP adapter on each client's session that gives every request a (connect, read) timeout from
-   `config.HTTP_TIMEOUT`.
-2. Retry safely at the same layer: connection errors for any method (the request never reached Alpaca), read
-   errors for GET only. Never retry a POST after a read error: the order may have been accepted.
-3. Fail loudly at import if a future SDK version no longer has the session the adapter needs.
-4. Tests: a request without a timeout gets the default; an explicit timeout is kept; all five clients have the
-   adapter on https; the retry policy does not retry POST on a read error; a timeout inside the trading loop is
-   reported by the main loop and retried, with the kill switch state kept.
+1. `submit_entry(request, price)` computes gross exposure (sum of |market value| of all positions, from Alpaca,
+   plus this order's notional) and refuses the order if it would exceed `MAX_GROSS_EXPOSURE` x equity. The design
+   maximum is 2.0; allow a small headroom for intraday drift of the swing positions.
+2. Refuse any order whose quantity or price is not a positive finite number.
+3. A refused entry raises, so the caller's existing error path alerts; it never silently shrinks the order.
+4. Tests: an entry inside the cap passes; one that would breach it is refused with the numbers in the message;
+   short exposure counts as exposure; NaN or zero quantity or price is refused; momentum and swing call sites pass
+   their price; the account read failing refuses the entry (fail closed).

@@ -58,7 +58,8 @@ HALT_FILE = Path(__file__).with_name("HALT")    # exists = halted. Create it by 
                                                 # it to trade again (the drawdown is then measured from that day)
 
 # Execution
-MAX_SPREAD_PCT = 0.002      # skip entry if bid/ask spread > 0.2%
+HTTP_TIMEOUT = (5, 30)      # seconds to connect to Alpaca, seconds to wait for its reply (the SDK sets no timeout)
+MAX_SPREAD_PCT = 0.002     # skip entry if bid/ask spread > 0.2%
 ENTRY_TIMEOUT_MIN = 10      # cancel unfilled entry orders after this long
 NO_ENTRY_MINUTES_AFTER_OPEN = 15    # stocks: no entries 9:30-9:45 ET (opening noise; indicators are still
                                     # mostly yesterday's bars then)

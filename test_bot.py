@@ -417,6 +417,75 @@ class Scanner(BotTestCase):
         self.assertEqual(bot.sector("MU"), "other:MU")
         self.assertEqual(bot.market_side("MU"), 0)
 
+class Transport(unittest.TestCase):
+    """The real clients (BotTestCase is not used: it swaps them for mocks)."""
+
+    def test_every_alpaca_client_has_the_timeout_adapter(self):
+        for c in (bot.trading_client, bot.data_client, bot.crypto_client, bot.news_client, bot.screener_client):
+            adapter = c._session.get_adapter("https://paper-api.alpaca.markets/v2/orders")
+            self.assertIsInstance(adapter, bot._Timeout, type(c).__name__)
+            self.assertIs(adapter.max_retries, bot._RETRY)
+
+    def test_a_request_without_a_timeout_gets_one(self):
+        with mock.patch("requests.adapters.HTTPAdapter.send") as send:
+            bot._Timeout().send("request")
+            bot._Timeout().send("request", timeout=None)   # what requests passes when the caller gave none
+            bot._Timeout().send("request", timeout=3)
+        self.assertEqual([c.kwargs["timeout"] for c in send.call_args_list],
+                         [bot.config.HTTP_TIMEOUT, bot.config.HTTP_TIMEOUT, 3])
+
+    def test_only_requests_that_are_safe_to_repeat_are_retried(self):
+        from urllib3.exceptions import ConnectTimeoutError, ReadTimeoutError
+        no_reply = ReadTimeoutError(None, "/v2/orders", "read timed out")
+        never_sent = ConnectTimeoutError(None, "connect timed out")
+        with self.assertRaises(ReadTimeoutError):   # an order with no reply may have been accepted: never re-sent
+            bot._RETRY.increment(method="POST", url="/v2/orders", error=no_reply)
+        with self.assertRaises(ReadTimeoutError):   # nor a close or a cancel
+            bot._RETRY.increment(method="DELETE", url="/v2/positions/QQQ", error=no_reply)
+        self.assertEqual(bot._RETRY.increment(method="GET", url="/v2/account", error=no_reply).read, 1)
+        self.assertEqual(bot._RETRY.increment(method="POST", url="/v2/orders", error=never_sent).connect, 2)
+
+    def test_a_server_that_never_answers_times_out_and_the_order_is_sent_once(self):
+        import socket
+        import threading
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(5)
+        accepted = []
+
+        def accept():   # take every connection, answer none
+            while True:
+                try:
+                    accepted.append(server.accept()[0])
+                except OSError:
+                    return
+        threading.Thread(target=accept, daemon=True).start()
+        self.addCleanup(lambda: [s.close() for s in [server, *accepted]])
+        session = bot.requests.Session()
+        session.trust_env = False   # no proxy from the environment
+        session.mount("http://", bot._Timeout(max_retries=bot._RETRY))
+        with mock.patch.object(bot.config, "HTTP_TIMEOUT", (2, 0.3)), \
+                self.assertRaises(bot.requests.exceptions.ReadTimeout):
+            session.post(f"http://127.0.0.1:{server.getsockname()[1]}/v2/orders", json={})   # no timeout given
+        self.assertEqual(len(accepted), 1)
+
+
+class MainLoop(BotTestCase):
+    def test_a_timeout_in_the_loop_is_alerted_once_and_retried_every_minute(self):
+        timeout = bot.requests.exceptions.ReadTimeout("read timed out")
+        with mock.patch.object(bot, "loop_once", side_effect=[timeout, timeout, None]) as once, \
+                mock.patch.object(bot, "TradingStream"), mock.patch.object(bot, "threading"), \
+                mock.patch.object(bot, "key_pressed", return_value=False), \
+                mock.patch.object(bot, "seconds_until_next_bar", return_value=300), \
+                mock.patch.object(bot, "sleep_with_key_listener", side_effect=[False, False, True]) as nap:
+            bot.main()
+        self.assertEqual(once.call_count, 3)                                       # the loop survived both
+        self.assertEqual([c.args[0] for c in nap.call_args_list], [60, 60, 300])   # retry, retry, normal pace
+        self.assertEqual(sum("ReadTimeout" in n for n in self.notes), 1)           # one alert for the repeated error
+        self.assertIsNone(bot.state["last_error"])
+        self.assertEqual(self.notes[-1], "=== Bot stopped ===")
+
+
 class EquityCurve(unittest.TestCase):
     def test_flat_days_are_kept_and_no_exit_is_dropped(self):
         idx = pd.date_range("2026-11-02 15:00", periods=3, freq="1D", tz="UTC")
