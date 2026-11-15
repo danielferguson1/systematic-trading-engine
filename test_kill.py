@@ -246,15 +246,52 @@ class Loop(KillCase):
 
 class Chokepoint(KillCase):
     def test_entries_are_refused_under_either_switch(self):
-        req = NS(symbol="QQQ")
+        req = NS(symbol="QQQ", qty=10)
         for kill in ("day", "halt"):
             bot.state["kill"] = kill
             with self.assertRaisesRegex(RuntimeError, f"kill switch on \\({kill}\\): entry in QQQ refused"):
-                bot.submit_entry(req)
+                bot.submit_entry(req, 500.0)
         self.client.submit_order.assert_not_called()
         bot.state["kill"] = None
-        bot.submit_entry(req)
+        self.account(100_000)
+        bot.submit_entry(req, 500.0)
         self.client.submit_order.assert_called_once_with(req)
+
+    def test_gross_exposure_cap_counts_longs_and_shorts(self):
+        self.account(100_000)
+        self.client.get_all_positions.return_value = [NS(market_value="100000"), NS(market_value="-60000")]
+        bot.submit_entry(NS(symbol="QQQ", qty=100), 499.0)            # 160k + 49.9k = 2.099x: inside 2.1x
+        self.client.submit_order.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, r"positions \$160,000 \+ this order \$50,100 would exceed 2.1x "
+                                                  r"equity \$100,000"):
+            bot.submit_entry(NS(symbol="QQQ", qty=100), 501.0)      # 2.101x
+        self.assertEqual(self.client.submit_order.call_count, 1)
+
+    def test_a_ten_times_too_large_order_is_refused(self):
+        self.account(100_000)   # a sizing bug: 2,000 shares instead of 200
+        with self.assertRaisesRegex(RuntimeError, "would exceed"):
+            bot.submit_entry(NS(symbol="QQQ", qty=2000), 500.0)
+        self.client.submit_order.assert_not_called()
+
+    def test_an_order_that_is_not_an_order_is_refused(self):
+        self.account(100_000)
+        for qty, price in ((0, 500.0), (-5, 500.0), (float("nan"), 500.0), (None, 500.0),
+                           (10, 0.0), (10, float("nan")), (10, float("inf"))):
+            with self.assertRaisesRegex(RuntimeError, "is not an order"):
+                bot.submit_entry(NS(symbol="QQQ", qty=qty), price)
+        self.client.submit_order.assert_not_called()
+
+    def test_no_entry_when_the_account_cannot_be_read(self):
+        self.client.get_account.side_effect = TimeoutError("read timed out")
+        with self.assertRaises(TimeoutError):
+            bot.submit_entry(NS(symbol="QQQ", qty=10), 500.0)
+        self.client.get_account.side_effect = None
+        for equity, positions in (("nan", []), (None, []), ("100000", [NS(market_value=None)])):
+            self.client.get_account.return_value = NS(equity=equity)  # or a number is missing or nonsense
+            self.client.get_all_positions.return_value = positions
+            with self.assertRaisesRegex(RuntimeError, "would exceed"):
+                bot.submit_entry(NS(symbol="QQQ", qty=10), 500.0)
+        self.client.submit_order.assert_not_called()
 
 
 class Store(unittest.TestCase):

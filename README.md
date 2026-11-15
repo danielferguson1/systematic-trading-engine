@@ -96,6 +96,9 @@ trading as well.
 To trade again after a halt, delete `HALT`. The drawdown is then measured from the equity on the day you delete it. A withdrawal
 lowers equity like a loss does: after one, expect the switches to fire, and delete `HALT` once you have checked.
 Every order that adds risk goes through one function (`submit_entry` in `bot.py`), which refuses while a switch is on.
+It also refuses an entry that would take all positions, long and short, above `MAX_GROSS_EXPOSURE` (2.1) times
+equity: swing plus day trading is 2x by design, and Alpaca would lend up to 4x. A refused entry is alerted, not
+shrunk to fit.
 
 ## Day trading: intraday momentum (momentum.py), `STRATEGY = "momentum"`
 

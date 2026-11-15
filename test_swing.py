@@ -267,7 +267,8 @@ class SwingCycle(BotTestCase):
 
     def test_stale_price_skips_that_symbol_then_raises_for_a_retry(self):
         self.ages["QQQ"] = timedelta(hours=1)
-        self.client.get_all_positions.return_value = [NS(symbol="QQQ", qty="5")]   # held, but unpriced: kept
+        self.client.get_all_positions.return_value = [NS(symbol="QQQ", qty="5", market_value="800")]   # held, but
+        # unpriced: kept
         with self.assertRaisesRegex(RuntimeError, "QQQ: no fresh price"):
             self.run_cycle()
         self.assertEqual([c.args[0].symbol for c in self.client.submit_order.call_args_list], ["SPY"])

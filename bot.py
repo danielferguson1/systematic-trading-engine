@@ -10,6 +10,7 @@ Qwen can only veto an SMA/RSI or crypto BUY after reading recent headlines.
 import csv
 import io
 import json
+import math
 import os
 import re
 import threading
@@ -201,10 +202,24 @@ def halt_account():
         raise RuntimeError(f"HALT: Alpaca refused to close {', '.join(failed)}. STILL HELD, check Alpaca now")
 
 
-def submit_entry(request):
-    """Every order that adds risk goes through here, so no entry path can get past a kill switch."""
+def submit_entry(request, price: float):
+    """Every order that adds risk goes through here, so no entry path can get past a kill switch or the exposure
+    cap. `price`: what one share or coin costs now (a market order carries no price of its own). A refused entry
+    raises: the order is never shrunk to fit. If the account can't be read, nothing is sent."""
+    sym = request.symbol
     if state["kill"]:
-        raise RuntimeError(f"kill switch on ({state['kill']}): entry in {request.symbol} refused")
+        raise RuntimeError(f"kill switch on ({state['kill']}): entry in {sym} refused")
+    qty = float(request.qty or 0)
+    if not (qty > 0 and price > 0 and math.isfinite(qty * price)):   # also catches NaN
+        raise RuntimeError(f"entry in {sym} refused: {qty:g} at ${price:,.2f} is not an order")
+    equity = float(trading_client.get_account().equity or "nan")   # nan: a number Alpaca left out refuses the entry
+    # shortcut: counts positions, not entries sent seconds ago that Alpaca hasn't booked yet; one pass of the bot
+    # sends at most ~1x equity of those, so the cap can be overshot by that much for a moment. Count open entry
+    # orders too if a strategy ever sends resting entries this large.
+    gross = sum((abs(float(p.market_value or "nan")) for p in trading_client.get_all_positions()), 0.0)
+    if not gross + qty * price <= config.MAX_GROSS_EXPOSURE * equity:
+        raise RuntimeError(f"entry in {sym} refused: positions ${gross:,.0f} + this order ${qty * price:,.0f} would "
+                           f"exceed {config.MAX_GROSS_EXPOSURE:g}x equity ${equity:,.0f}")
     return trading_client.submit_order(request)
 
 
@@ -553,7 +568,7 @@ def orb_place(ctx):
         try:
             order = submit_entry(StopOrderRequest(
                 symbol=p.symbol, qty=p.qty, side=side, time_in_force=TimeInForce.DAY, stop_price=p.trigger,
-                client_order_id=f"{ORB_ENTRY}{today:%Y%m%d}-{p.symbol}"))
+                client_order_id=f"{ORB_ENTRY}{today:%Y%m%d}-{p.symbol}"), p.trigger)
         except Exception as e:
             skipped.append(f"{p.symbol} (rejected: {str(e)[:60]})")
             continue
@@ -723,9 +738,10 @@ def swing_cycle(ctx):
             if target[s] <= 0:
                 order = trading_client.close_position(s)   # the whole position, fractional part included
             else:   # a sell only reduces risk: it is never held back by a kill switch
-                order = (submit_entry if qty > 0 else trading_client.submit_order)(MarketOrderRequest(
+                request = MarketOrderRequest(
                     symbol=s, qty=abs(qty), side=side, time_in_force=TimeInForce.DAY,
-                    client_order_id=f"{SWING_PREFIX}{today:%Y%m%d}-{s}-{uuid.uuid4().hex[:8]}"))
+                    client_order_id=f"{SWING_PREFIX}{today:%Y%m%d}-{s}-{uuid.uuid4().hex[:8]}")
+                order = submit_entry(request, live[s]) if qty > 0 else trading_client.submit_order(request)
         except Exception as e:
             failed.append(f"{s}: {type(e).__name__}: {e}")
             continue
@@ -807,7 +823,7 @@ def momentum_trade(sym: str, held: float, goal: int, price: float, today) -> lis
             qty, side = abs(goal - held), OrderSide.BUY if goal > held else OrderSide.SELL
             order = submit_entry(MarketOrderRequest(
                 symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY,
-                client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{uuid.uuid4().hex[:8]}"))
+                client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{uuid.uuid4().hex[:8]}"), price)
             db.log("orders", symbol=key(sym), side=side.value, qty=qty, limit_price=price, order_id=str(order.id),
                    note=f"entry: momentum {'long' if goal > 0 else 'short'}")
             done.append(f"{side.value.upper()} {qty:g}")
@@ -1195,7 +1211,7 @@ def enter_stock(symbol, qty, ask, row, ctx) -> str:
     order = submit_entry(LimitOrderRequest(
         symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.GTC,
         limit_price=limit, order_class=OrderClass.BRACKET,
-        take_profit=TakeProfitRequest(limit_price=tp), stop_loss=StopLossRequest(stop_price=stop)))
+        take_profit=TakeProfitRequest(limit_price=tp), stop_loss=StopLossRequest(stop_price=stop)), limit)
     db.log("orders", symbol=symbol, side="buy", qty=qty, limit_price=limit,
            stop_price=stop, take_profit=tp, order_id=str(order.id), note="entry: bracket")
     commit_risk(symbol, order.id, qty, qty * (limit - stop), ctx)
@@ -1209,7 +1225,7 @@ def enter_crypto(symbol, qty, ask, row, ctx) -> str:
     """Immediate-or-cancel limit at the ask (no stale orders), then a stop as soon as it fills."""
     limit = strategy.round_to_increment(ask, 0.01, up=True)
     order = submit_entry(LimitOrderRequest(
-        symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.IOC, limit_price=limit))
+        symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.IOC, limit_price=limit), limit)
     db.log("orders", symbol=key(symbol), side="buy", qty=qty, limit_price=limit,
            order_id=str(order.id), note="entry: crypto ioc")
     filled = wait_for_order(order.id)

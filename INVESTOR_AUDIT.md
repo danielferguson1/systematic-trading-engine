@@ -34,7 +34,7 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | 1 | CRITICAL | Risk | No account-level kill switch. `DAILY_LOSS_PCT` only blocks ORB/SMA/crypto entries; momentum and swing (the only live strategies) ignore it. No max-drawdown stop, no manual emergency stop. | **fixed, iteration 1** |
 | 2 | CRITICAL | Risk | Momentum holds up to 100% of equity in QQQ with no stop order at the broker; its exits are checked every 30 minutes by the bot only. Bot down = unprotected position, held overnight if the close-out is missed. | **fixed, iteration 2** |
 | 3 | HIGH | Execution | Alpaca SDK calls have no HTTP timeout (`alpaca/common/rest.py` passes none to `requests`). A stalled connection blocks the single-threaded loop forever: no decisions, no close-out, no alert. No retry on connection errors either (the SDK retries only 429/504). | **fixed, iteration 3** |
-| 4 | HIGH | Risk | No cap on gross exposure or check of buying power. Swing (up to 100%) plus momentum (100%) is 2x by design; nothing enforces even that, and an order size is never sanity-checked against equity before it is sent. | open |
+| 4 | HIGH | Risk | No cap on gross exposure or check of buying power. Swing (up to 100%) plus momentum (100%) is 2x by design; nothing enforces even that, and an order size is never sanity-checked against equity before it is sent. | **fixed, iteration 4** |
 | 5 | HIGH | Execution | Entry orders use random `client_order_id`s. A submit that times out after Alpaca accepted it can be sent twice within the retry window; nothing at the broker rejects the duplicate. | open |
 | 6 | HIGH | Observability | No heartbeat: if the process dies or hangs, nothing tells the operator (Telegram only reports a clean stop). No log file, console output only. The fill websocket can die silently. | open |
 | 7 | MEDIUM | Costs | Live slippage is never measured against the backtest's assumption. The README says the momentum edge is about 7 bps a day and falls to ~2%/yr at 2 bps a side, so this is the number that decides whether the strategy works live. Replay in iteration 2: break-even is ~2.7 bps a side; each extra 1 bps costs ~4.5%/yr. Raised to **HIGH**. | open |
@@ -144,19 +144,42 @@ Not verified: against the real Alpaca API.
 
 Re-score: **NO-GO**. No critical item open; exposure cap, duplicate orders, heartbeat and slippage remain high.
 
+### Iteration 4 (2026-11-15): gross exposure cap at the entry chokepoint. Shortcoming 4 fixed.
+
+What changed (`bot.py`, `config.py`, `README.md`):
+- `submit_entry(request, price)` now reads equity and all positions from Alpaca before every entry and refuses
+  the order if positions (long plus short, at market value) plus the order would exceed `MAX_GROSS_EXPOSURE`
+  (2.1) x equity. 2x is the design and the backtest; 0.1 is room for the day's drift.
+- An order whose quantity or price is zero, negative, NaN or infinite is refused.
+- Fail closed: if the account read fails, or Alpaca leaves a number out, nothing is sent. A refused entry raises
+  into the caller's existing alert path; the order is never shrunk to fit.
+- All five entry call sites pass the price they decided on.
+
+Verified: 174 tests pass (4 new): inside and just outside the cap, shorts counted, a 10x sizing bug refused,
+not-an-order inputs, unreadable or incomplete account. Lint and type gates unchanged.
+
+Known limit (in the code as a `shortcut:` comment): the cap counts booked positions, not entries sent seconds
+earlier that Alpaca has not booked yet. One pass sends at most about 1x equity of those.
+
+Review: the changes of iterations 3 and 4 are reviewed together with iteration 5 (same function).
+
+Re-score: **NO-GO**. Duplicate orders, heartbeat and slippage measurement remain high.
+
 ## Next self-generated prompt
 
-**Iteration 4: gross exposure cap and order size check at the chokepoint (shortcoming 4).**
+**Iteration 5: idempotent order placement (shortcoming 5).**
 
-Swing (up to 100% of equity) plus momentum (100%) is 2x by design, and nothing enforces it. A bug in sizing, a
-stale equity figure or a hand-opened position can push the account past what was backtested, and Alpaca will
-lend up to 4x intraday. Enforce the limit where every entry already passes:
+Two ways an order can be placed twice today: (a) the SDK re-sends any request, POST included, on a 504 or 429
+reply, and Alpaca only rejects the copy if it carries the same `client_order_id`; bracket, crypto and stop orders
+carry none. (b) Momentum and swing entries use a random id suffix, so the bot's own retry 60s after a lost reply
+sends a new id; today only the position check on the next pass stands between that and a double position.
 
-1. `submit_entry(request, price)` computes gross exposure (sum of |market value| of all positions, from Alpaca,
-   plus this order's notional) and refuses the order if it would exceed `MAX_GROSS_EXPOSURE` x equity. The design
-   maximum is 2.0; allow a small headroom for intraday drift of the swing positions.
-2. Refuse any order whose quantity or price is not a positive finite number.
-3. A refused entry raises, so the caller's existing error path alerts; it never silently shrinks the order.
-4. Tests: an entry inside the cap passes; one that would breach it is refused with the numbers in the message;
-   short exposure counts as exposure; NaN or zero quantity or price is refused; momentum and swing call sites pass
-   their price; the account read failing refuses the entry (fail closed).
+1. Give every order the bot sends a `client_order_id`, set at the chokepoint if the caller gave none, so an
+   SDK-level re-send is always rejected by Alpaca as a duplicate.
+2. Make the momentum and swing entry ids deterministic per decision: momentum = day + check minute + side,
+   swing = day + symbol + side. A second submit for the same decision is then refused by Alpaca itself.
+3. Treat Alpaca's duplicate-id rejection as "already placed", not as a failure to alert on: find the existing
+   order and carry on with it.
+4. Tests: SDK-style double submit of the same request object carries the same id; a retried momentum check and a
+   retried swing symbol reuse their ids; different checks, sides and days get different ids; a duplicate
+   rejection resolves to the existing order; protective stops and closes get ids too.

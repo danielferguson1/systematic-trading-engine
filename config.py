@@ -54,6 +54,9 @@ KILL_DAILY_LOSS_PCT = 0.03  # equity 3% below yesterday's close: intraday stock 
                             # nothing that adds risk is placed until the next New York day (swing exits still run)
 KILL_DRAWDOWN_PCT = 0.20    # equity 20% below its high-water mark (the worst backtested drawdown is -18.5%): the bot
                             # writes HALT_FILE, cancels every order, closes every position and places nothing
+MAX_GROSS_EXPOSURE = 2.1    # no entry may take positions (long + short, at market value) above this x equity.
+                            # Swing (up to 1x) + day trading (1x) is 2x by design and as backtested; 0.1 is room
+                            # for the day's drift. Alpaca itself would lend up to 4x intraday
 HALT_FILE = Path(__file__).with_name("HALT")    # exists = halted. Create it by hand for an emergency stop; delete
                                                 # it to trade again (the drawdown is then measured from that day)
 
