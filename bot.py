@@ -214,7 +214,7 @@ def kill_switch(now) -> str | None:
 
 def halt_account():
     """Halted: cancel every order and close every position, swing and crypto included. Runs when the halt starts, then
-    again whenever a position is left with no order of its own working (a close Alpaca refused, a fill that arrived late).
+    again whenever a position is left with no order of its own working (a close Alpaca refused, a late fill).
     Raises if a close is refused, so the main loop alerts and retries in 60s."""
     first = not state["halted"]
     if not first and not ({key(p.symbol) for p in trading_client.get_all_positions()}
@@ -334,7 +334,7 @@ def latest_quote(symbol: str):
         StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=config.DATA_FEED))[symbol]
 
 
-_assets = {}
+_assets: dict = {}
 
 
 def asset_limits(symbol: str) -> tuple[float, float]:
@@ -414,7 +414,7 @@ def service_status(name: str, error: Exception | None, down_msg: str):
 # ---------- earnings calendar (code, not the LLM) ----------
 
 EARNINGS_URL = "https://www.alphavantage.co/query"
-_earnings = {}  # New York date fetched -> {report date: set of symbols}
+_earnings: dict = {}  # New York date fetched -> {report date: set of symbols}
 
 
 def parse_earnings(text: str) -> dict:
@@ -423,7 +423,7 @@ def parse_earnings(text: str) -> dict:
     text = text.strip()
     if not text.startswith("symbol,"):
         raise ValueError(f"unexpected calendar response: {text[:200]}")
-    out = {}
+    out: dict = {}
     for row in csv.DictReader(io.StringIO(text)):
         if row.get("symbol") and row.get("reportDate"):
             out.setdefault(date.fromisoformat(row["reportDate"]), set()).add(row["symbol"].strip().upper())
@@ -711,7 +711,7 @@ def orb_cycle(ctx):
 # ---------- swing: index ETFs held for days to months (swing.py has the rules) ----------
 
 SWING_PREFIX = "swg-"   # client_order_id prefix
-_fractionable = {}
+_fractionable: dict = {}
 
 
 def fractionable(symbol: str) -> bool:
@@ -819,7 +819,7 @@ def swing_cycle(ctx):
 # ---------- momentum: intraday trend on one ETF (momentum.py has the rules) ----------
 
 MOM_PREFIX = "mom-"   # client_order_id prefix
-_mom = {}             # today's session times, yesterday's close and noise area; rebuilt each session
+_mom: dict = {}       # today's session times, yesterday's close and noise area; rebuilt each session
 
 
 def is_mom(order) -> bool:
@@ -833,7 +833,8 @@ def momentum_prepare(now) -> dict:
     if _mom.get("day") == today:
         return _mom
     sym = config.MOMENTUM_SYMBOL
-    cal = trading_client.get_calendar(GetCalendarRequest(start=today - timedelta(days=45), end=today))
+    cal: list[Any] = list(trading_client.get_calendar(GetCalendarRequest(start=today - timedelta(days=45),
+                                                                         end=today)))
     if not cal or cal[-1].date != today:
         raise RuntimeError(f"momentum: {today} is not a session in Alpaca's calendar")
     past = cal[-1 - config.MOMENTUM_LOOKBACK:-1]
@@ -1000,7 +1001,7 @@ def momentum_cycle(ctx):
 def open_orders(symbol: str | None = None):
     """Filtered here rather than by the API, so 'BTC/USD' and 'BTCUSD' both match."""
     orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
-    return [o for o in orders if symbol is None or key(o.symbol) == key(symbol)]
+    return [o for o in orders if symbol is None or key(o.symbol or "") == key(symbol)]
 
 
 def place_stop(symbol: str, qty: float, stop_price: float, side: OrderSide = OrderSide.SELL,
@@ -1009,6 +1010,7 @@ def place_stop(symbol: str, qty: float, stop_price: float, side: OrderSide = Ord
     CRYPTO_STOP_LIMIT_GAP below."""
     if state["kill"] == "halt":   # the position is being closed: a stop arriving after that would open a new one
         raise RuntimeError(f"halted: stop for {symbol} not placed")
+    req: StopLimitOrderRequest | StopOrderRequest
     if is_crypto(symbol):
         limit = strategy.round_to_increment(stop_price * (1 - config.CRYPTO_STOP_LIMIT_GAP), 0.01)
         req = StopLimitOrderRequest(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC,
@@ -1348,7 +1350,7 @@ def run_trading_cycle(clock, stocks: bool):
         check_ollama()  # sends the recovery alert once Ollama is back
 
     account = trading_client.get_account()
-    equity, last_equity = float(account.equity), float(account.last_equity)
+    equity, last_equity = float(account.equity or 0), float(account.last_equity or 0)   # 0: loss_hit, no entries
     loss_hit = bool(state["kill"]) or equity <= last_equity * (1 - config.DAILY_LOSS_PCT)
     if loss_hit and not state["kill"] and state["loss_alert_day"] != now.date():
         state["loss_alert_day"] = now.date()
@@ -1367,11 +1369,11 @@ def run_trading_cycle(clock, stocks: bool):
         "risk_today": risk_today, "entries_today": entries_today,
         "positions": positions, "swing_held": set(all_positions) & keep,
         "pending_symbols": {key(o.symbol) for o in pending},
-        "exposure": sum(abs(float(p.market_value)) for p in positions.values())
+        "exposure": sum((abs(float(p.market_value or 0)) for p in positions.values()), 0.0)
                     + sum(float(o.qty) * float(o.limit_price or 0) for o in pending),
     }
 
-    jobs = []  # (symbol, bars, spy_up)
+    jobs: list[tuple[str, Any, bool | None]] = []  # (symbol, bars, spy_up)
     if stocks and config.STRATEGY == "orb":
         orb_cycle(ctx)
     elif stocks and config.STRATEGY == "sma_rsi":
@@ -1390,9 +1392,9 @@ def run_trading_cycle(clock, stocks: bool):
         cbars = fetch_crypto_bars(crypto_symbols(), now)
         jobs += [(s, cbars.get(s), None) for s in crypto_symbols()]
 
-    for symbol, df, spy_up in jobs:
+    for symbol, df, regime in jobs:
         try:
-            scan_symbol(symbol, df, spy_up, ctx)
+            scan_symbol(symbol, df, regime, ctx)
             state["symbol_errors"].pop(symbol, None)
         except Exception as e:
             report_symbol_error(symbol, e)
@@ -1524,6 +1526,10 @@ def seconds_until_next_bar() -> float:
 
 
 def check_config():
+    if os.getenv("ALPACA_PAPER", "true").strip().lower() not in ("true", "1", "yes"):
+        raise SystemExit("ALPACA_PAPER is not true in .env, but this code only trades the paper account (paper=True is "
+                         "fixed in bot.py). Going live is a deliberate code change, not a setting: see the go-live "
+                         "conditions in INVESTOR_AUDIT.md.")
     if config.STRATEGY not in ("none", "orb", "sma_rsi", "momentum"):
         raise SystemExit(f"config.STRATEGY must be 'none', 'orb', 'sma_rsi' or 'momentum', not {config.STRATEGY!r}")
     if config.STRATEGY == "momentum" and config.MOMENTUM_SYMBOL in swing_symbols():

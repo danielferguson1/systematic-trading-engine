@@ -263,9 +263,11 @@ def load_minute_sessions(key_id, secret, symbol: str, start: str) -> list[tuple]
 
 def simulate_momentum(sessions: list[tuple], cost="alpaca", equity: float = START_EQUITY) -> pd.DataFrame:
     """The bot's momentum rules on load_minute_sessions() output: decisions at momentum.check_minutes(), the hard
-    stop (MOMENTUM_STOP_PCT) on every 1-minute close in between, flat at the close-out. cost: "alpaca" = $0.005 a share (half a 1-cent spread) + SEC fee 0.278 bps on sales, or bps per side.
+    stop (MOMENTUM_STOP_PCT) on every 1-minute close in between, flat at the close-out. cost: "alpaca" = $0.005 a
+    share (half a 1-cent spread) + SEC fee 0.278 bps on sales, or bps per side.
     Returns per session: equity before it, return, entries."""
-    past, rows, prev = [], [], None
+    past: list = []
+    rows, prev = [], None
     for day, o, prices, vwaps, n in sessions:
         if prev is not None and len(past) >= config.MOMENTUM_LOOKBACK - 4:
             sig = momentum.sigma(past)

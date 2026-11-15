@@ -14,8 +14,8 @@ def round_trips(fills) -> list[float]:
     FIFO-matches each fill against open lots on the other side (longs and shorts); returns realized P&L per
     closing order. A sell with nothing to close opens a short, except in LONG_ONLY symbols, where it can only be
     a position opened before logging began and is ignored."""
-    lots = defaultdict(deque)   # symbol -> [signed qty, price]; all lots of a symbol share one sign
-    pnl_by_order = {}
+    lots: dict = defaultdict(deque)   # symbol -> [signed qty, price]; all lots of a symbol share one sign
+    pnl_by_order: dict = {}
     for symbol, side, qty, price, order_id in fills:
         sign = 1 if side == "buy" else -1
         remaining, pnl, matched = qty, 0.0, False

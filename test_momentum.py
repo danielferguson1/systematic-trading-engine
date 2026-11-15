@@ -355,6 +355,14 @@ class Wiring(BotTestCase):
         with mock.patch.object(config, "SWING_DIP_SYMBOLS", ("SPY", "QQQ")), self.assertRaises(SystemExit):
             bot.check_config()
 
+    def test_asking_for_live_trading_in_env_refuses_to_start(self):
+        for value in ("false", "0", "live", ""):   # the code is paper-only: the setting must not pretend otherwise
+            with mock.patch.dict("os.environ", {"ALPACA_PAPER": value}), self.assertRaisesRegex(SystemExit, "paper"):
+                bot.check_config()
+        for value in ("true", "True", "1"):
+            with mock.patch.dict("os.environ", {"ALPACA_PAPER": value}):
+                bot.check_config()
+
     def market_open(self):
         self.client.get_account.return_value = NS(equity="10000", last_equity="10000")
         self.client.get_all_positions.return_value = []
