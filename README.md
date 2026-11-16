@@ -53,7 +53,8 @@ The two parts complement each other: day trading is flat overnight and goes shor
 | `report.py` | Paper-account performance (win rate, Sharpe, max drawdown) |
 | `db.py` | SQLite log in `trades.db`: decisions, orders, fills, kill-switch state |
 | `test_*.py` | Unit tests; offline, partly on real AAPL bars in `fixtures/` |
-| `pyproject.toml`, `.github/` | Lint (`ruff check .`) and type (`mypy`) settings; the same checks plus the tests in CI |
+| `pyproject.toml`, `.github/` | Lint (`ruff check .`) and type (`mypy`) settings; the same checks plus the tests in CI. `pip install -r requirements-dev.txt` installs both |
+| `mutation_check.py` | Proof that the safety checks are tested: switches each kill switch, cap and stop rule off in a temporary copy and confirms a test fails (about 4 minutes) |
 | `INVESTOR_AUDIT.md` | Due-diligence audit of 2026-11-15: what was wrong, what was fixed, and the conditions for real money |
 
 ## Setup

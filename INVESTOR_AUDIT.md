@@ -6,16 +6,21 @@ Question asked every iteration: **would I put real capital into this bot right n
 Scope: the bot as configured (`SWING = True`, `STRATEGY = "momentum"`, crypto off). ORB, SMA/RSI and crypto are
 off and were shown to have no edge; they are audited only where they share code with the live paths.
 
-Verification gate for every iteration (no CI exists yet):
-- `python -m unittest` (baseline before the audit: 129 tests, all pass)
-- `ruff check --select F,E9,B,S110,S113` clean on the files touched
-- `mypy --ignore-missing-imports --disable-error-code union-attr` error count does not grow (baseline: 23). The
-  SDK types every return as `Model | dict`, which adds ~50 `union-attr` reports that say nothing about this code.
+Verification gate for every iteration (`pip install -r requirements-dev.txt` installs the tools):
+- `python -m unittest` (129 tests before the audit, all pass)
+- `ruff check .` and `mypy` clean (settings in `pyproject.toml`)
+- from iteration 9: `python mutation_check.py`, which switches every money guard off in turn and fails unless a
+  test notices each one
 
-## Current investment verdict: INVESTABLE, first rung only (paper now; real money through the staged gates)
+## Current investment verdict: CONDITIONAL (re-audit in progress, 2026-11-16)
 
-After 8 iterations, 2026-11-15. Every critical and high shortcoming below is closed in code and covered by
-passing tests (205, from 129), each change went through an independent review, and lint and type checks are clean.
+The verdict after iteration 8 was "INVESTABLE, first rung only". A second pass on 2026-11-16 did not take that on
+trust and found it one step too generous: three high items were open (12, 13 and 15 in the table). 12 is closed;
+the verdict goes back up only when 13 and 15 are closed and tested.
+
+The state after 8 iterations, 2026-11-15, for the record: every critical and high shortcoming then known was closed
+in code and covered by passing tests (205, from 129), each change went through an independent review, and lint and
+type checks were clean.
 
 Would I put real capital in today? **No, and not because of a defect on the list.** What stops me:
 
@@ -61,6 +66,12 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | 9 | MEDIUM | Strategy | Momentum on QQQ was picked after the same rules faded on SPY and lost on IWM (selection bias, stated in the README). Out-of-sample record 2.5 years. Swing and momentum were backtested "together" but the live paper record is one week. Not fixable in code: needs a paper track record and a staged capital plan with stop conditions. | **open: cannot be fixed in code.** Gated by the conditions for real money |
 | 10 | LOW | Ops | Windows-only (`msvcrt`), runs on a desktop inside OneDrive (SQLite file is cloud-synced; sleep kills the bot). | open, accepted (low). Mitigated by the hard stop, heartbeat and log file |
 | 11 | LOW | Security | Clean today: `.env` is git-ignored and was never committed, no key-shaped strings in git history, Telegram token kept out of error text, `paper=True` hard-coded. `ALPACA_PAPER` in `.env` is read by nothing (misleading). No dependency hashes. | **fixed, iterations 7-8** (secrets scrubbed from logs and alerts; `ALPACA_PAPER=false` refused). Dependency hashes: open, low |
+| 12 | HIGH | Verification | Found in the re-audit of 2026-11-16. "Verified by passing tests" was itself unverified: with 7 of 74 money guards switched off, every test still passed (among them the exposure cap on swing buys and the refusal to flip after a partly filled close). The lint and type tools were not installed on the machine and not pinned anywhere, so the gate could not be re-run. | **fixed, iteration 9** |
+| 13 | HIGH | Risk | Risk settings are never validated. A slip such as `KILL_DAILY_LOSS_PCT = 3` (meant as 3%) switches the daily kill off without a word; `MOMENTUM_STOP_PCT = 3` asks Alpaca for a stop at a negative price, so the position has none. | open |
+| 14 | MEDIUM | Execution | Nothing stops two copies of the bot on one account (a Task Scheduler restart plus a start by hand). Each would cancel the other's stops and close the other's positions. | open |
+| 15 | HIGH | Costs | The stop condition this audit sets for day trading (measured slippage above what the backtest can bear) is only a line in a daily message. Unattended, the bot keeps day trading at a measured loss. | open |
+| 16 | LOW | Execution | A stop put back for a day-trading short after a failed close is cancelled as a "stale entry" 10 minutes later and placed again in the same pass. | open |
+| 17 | MEDIUM | Risk | Real money only: the drawdown switch reads a withdrawal as a loss. Withdrawing 20% of the account would liquidate everything. | open: a procedure, not code (conditions for real money) |
 
 ## Iteration log
 
@@ -348,6 +359,46 @@ stopped by the machine for lack of memory; it produced no result. CI has not run
 low: no pagination beyond 500 closed orders a week; `bot.log` and `trades.db` sit in a OneDrive folder; a
 `restore_stop` for a momentum short can be swept as a stale entry and is re-placed on the next scan.
 
+## Re-audit, 2026-11-16
+
+A second pass over the whole codebase, starting from the question "is the verdict above earned?". Every claim was
+re-run, not read: the gate, the count of order paths (still one `submit_order`, inside `send_order`; closes and
+cancels only reduce risk), `.env` untracked. Then the claim "verified by passing tests" was itself put to the test.
+
+### Iteration 9 (2026-11-16): the tests are tested. Shortcoming 12 fixed.
+
+What was wrong:
+- `ruff` and `mypy` were installed on none of the three Python installations on the machine and pinned nowhere.
+  "Lint and type clean" could not be reproduced until they were installed again (both do pass).
+- The mutation check from the first audit never ran to the end. Run now: 74 money guards (kill switches, the entry
+  chokepoint, order ids, the hard stop, swing data checks, timeouts, secrets) switched off one at a time in a
+  scratch copy. **7 survived**: every test still passed without them.
+
+| guard that could be removed without a test failing | why the tests missed it |
+|---|---|
+| swing buys go through the exposure cap | no test put a swing buy near the cap |
+| a close that filled only in part stops the flip | the path was never run (line not covered) |
+| no day-trading order while another is open | the test passed for the wrong reason: a later check raised a similar message |
+| a hard stop on the wrong side is replaced | the only test also had the wrong price, which was caught instead |
+| bars that start late (no opening minutes) are refused | never run |
+| a day that is not a session is refused | never run |
+| swing sells go before buys | the test's input happened to be in the right order already |
+
+What changed (`test_momentum.py`, `test_swing.py`, `mutation_check.py`, `requirements-dev.txt`, CI, `README.md`):
+- 5 new tests and 3 sharpened ones close all 7, plus the two cases the earlier review left open: a day-trading
+  retry that Alpaca refuses as a duplicate, end to end; and a swing buy with the account already near the cap.
+- `mutation_check.py` keeps the list of guards and fails if any can be removed unnoticed, or if a guard's line
+  has changed and its entry was not updated. It runs in CI after the tests.
+- `requirements-dev.txt` pins the lint and type tools; CI installs from it.
+
+No trading code changed in this iteration: none of the 7 guards was broken, they were only unguarded against a
+future edit.
+
+Verified: 210 tests pass, `ruff check .` clean, `mypy` clean on 11 files, `python mutation_check.py`: 74 of 74
+caught. Coverage of `bot.py` by line: 83%; most of the rest is ORB, SMA/RSI, crypto and the scanner, all off.
+
+Re-score: **CONDITIONAL**. 13 and 15 are high and open.
+
 ## Conditions for real money
 
 The code trades the paper account only, on purpose. These are the gates I would hold it to before changing that.
@@ -385,4 +436,17 @@ The same rules on SPY went from the paper's results to +1.9%/yr after publicatio
 
 Not modelled anywhere, and the owner's to weigh: taxes (day trading produces short-term gains only), and that
 the "together" figure needs 2x intraday margin.
+
+## Next Self-Generated Prompt
+
+For iteration 10 (shortcomings 13, 14, 16):
+
+> In `bot.py`, make a wrong setting or a second copy impossible to run with, and test each case.
+> 1. `check_config()` refuses to start unless `KILL_DAILY_LOSS_PCT`, `KILL_DRAWDOWN_PCT`, `MAX_GROSS_EXPOSURE` and
+>    `MOMENTUM_SIZE` are above 0 and inside a sane upper bound, and `MOMENTUM_STOP_PCT` is 0 (off) or a fraction no
+>    larger than 0.2. The message names the setting, its value, and that 3% is written 0.03. NaN is refused.
+> 2. `single_instance()` takes an exclusive lock on a `bot.lock` file at startup (Windows `msvcrt.locking`, already
+>    imported) and refuses to start if another copy holds it. The lock goes when the process dies, however it dies.
+> 3. `cancel_stale_entries()` never treats a BUY stop order as an entry unless it is an ORB entry.
+> Add each new guard to `mutation_check.py`; the gate must pass with every guard caught.
 

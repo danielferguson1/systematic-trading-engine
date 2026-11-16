@@ -223,6 +223,7 @@ class Cycle(BotTestCase):
 
     def test_a_stop_on_the_wrong_side_or_at_an_old_price_is_replaced(self):
         for held, entry, old, want in ((-100, 99.0, NS(side=OrderSide.SELL, stop_price="97.97"), 101.97),
+                                       (-100, 99.0, NS(side=OrderSide.SELL, stop_price="101.97"), 101.97),   # side only
                                        (100, 102.0, NS(side=OrderSide.SELL, stop_price="97.97"), 98.94)):
             self.client.reset_mock()
             old.symbol, old.id, old.qty = "QQQ", "s1", "100"
@@ -301,9 +302,51 @@ class Cycle(BotTestCase):
 
     def test_open_order_blocks_a_new_one(self):
         self.client.get_orders.return_value = [NS(symbol="QQQ", id="pending")]
-        with self.assertRaisesRegex(RuntimeError, "still open"):
+        with self.assertRaisesRegex(RuntimeError, "still open; not adding another"):
             self.cycle()
         self.assertNotIn(30, self.state["done"])
+        self.client.cancel_order_by_id.assert_not_called()   # an entry on its way is not a stop to clear away
+
+    def test_bars_that_start_late_raise(self):
+        self.today = minute_bars(np.linspace(100.5, 101.0, 20), start=10, symbol="QQQ")   # no bars for 9:30-9:40
+        with self.assertRaisesRegex(RuntimeError, "no QQQ bars from today's open yet"):
+            self.cycle()                                       # the open and VWAP would both be wrong
+        self.assertNotIn(30, self.state["done"])
+        self.client.submit_order.assert_not_called()
+
+    def test_a_partly_filled_close_does_not_open_the_other_side(self):
+        self.state["done"].add(30)
+        self.state["shares"] = 100
+        self.today = minute_bars(np.r_[np.linspace(100.0, 101.0, 30), np.linspace(101.0, 99.0, 30)], symbol="QQQ")
+        self.client.get_order_by_id.return_value = NS(status=OrderStatus.CANCELED, filled_qty="60")
+        self.position(40)                                              # what the partial close left
+        with self.assertRaisesRegex(RuntimeError, "closing QQQ filled 60 of 100"):
+            self.cycle(AT_1000 + timedelta(minutes=30), held=100)      # a flip: 99.0 is under the lower band and VWAP
+        requests = [c.args[0] for c in self.client.submit_order.call_args_list]
+        self.assertEqual([(type(r), r.side, r.qty) for r in requests],
+                         [(StopOrderRequest, OrderSide.SELL, 40)])     # the rest is protected; no short on top of it
+        self.assertNotIn(60, self.state["done"])                       # retried in 60s
+
+    def test_a_retry_refused_as_a_duplicate_carries_on_with_the_first_order(self):
+        self.client.submit_order.side_effect = TimeoutError("read timed out")   # sent; the reply never came
+        with self.assertRaises(TimeoutError):
+            self.cycle()
+        duplicate = APIError('{"message": "client_order_id must be unique"}',
+                             http_error=NS(response=NS(status_code=422)))
+
+        def submit(req):
+            if isinstance(req, MarketOrderRequest):
+                raise duplicate
+            return NS(id="o-stop")
+        self.client.submit_order.side_effect = submit
+        self.client.get_order_by_client_id.return_value = NS(id="first", symbol="QQQ", side=OrderSide.BUY, qty="100",
+                                                             status=OrderStatus.FILLED, filled_qty="100")
+        self.position(100)                                             # the first order did fill
+        self.cycle(AT_1000 + timedelta(minutes=1))                     # the 60s retry, before the position shows
+        self.client.get_order_by_client_id.assert_called_once_with("mom-20261106-30-buy")
+        self.client.get_order_by_id.assert_called_with("first")        # waited on the order that exists
+        self.assertEqual([(r.side, r.qty) for r in self.stop_requests()], [(OrderSide.SELL, 100)])
+        self.assertIn(30, self.state["done"])
 
     def test_leftover_position_is_closed_before_the_first_check(self):
         with mock.patch.object(bot, "flatten") as flat:
@@ -346,6 +389,11 @@ class Prepare(BotTestCase):
     def test_patchy_history_raises(self):
         self.bars = self.bars.iloc[::2]
         with self.assertRaisesRegex(RuntimeError, "1-minute bars missing"):
+            bot.momentum_prepare(AT_1000)
+
+    def test_a_day_that_is_not_a_session_raises(self):
+        self.client.get_calendar.return_value = self.client.get_calendar.return_value[:-1]   # a holiday
+        with self.assertRaisesRegex(RuntimeError, "2026-11-06 is not a session"):
             bot.momentum_prepare(AT_1000)
 
 

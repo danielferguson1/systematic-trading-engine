@@ -110,7 +110,7 @@ class Orders(unittest.TestCase):
         self.assertEqual(swing.orders({"SPY": 0.7}, 10_300, {"SPY": 500.0}, {"SPY": 14.0}, {"SPY": True}), [])
 
     def test_exit_closes_everything_and_sells_come_first(self):
-        plan = swing.orders({"SPY": 0.0, "QQQ": 0.075, "IWM": 0.0}, 10_000, {"SPY": 500.0, "QQQ": 400.0, "IWM": 1.0},
+        plan = swing.orders({"QQQ": 0.075, "SPY": 0.0, "IWM": 0.0}, 10_000, {"SPY": 500.0, "QQQ": 400.0, "IWM": 1.0},
                             {"SPY": 3.33333, "QQQ": 0.0}, {"SPY": True, "QQQ": True, "IWM": True})
         self.assertEqual(plan, [("SPY", -3.33333), ("QQQ", 1.875)])    # IWM: nothing held, nothing to do
 
@@ -252,6 +252,15 @@ class SwingCycle(BotTestCase):
         self.client.submit_order.assert_not_called()
         self.client.close_position.assert_not_called()
         self.assertIn("dip trade on -> 7.5% of equity", self.notes[-1])
+
+    def test_a_buy_past_the_exposure_cap_is_refused_and_retried(self):
+        # another position at 1.5x equity (day trading gone wrong, say): the swing buy must not make it 2.2x
+        self.client.get_all_positions.return_value = [NS(symbol="AAPL", qty="600", market_value="150000")]
+        with self.assertRaisesRegex(RuntimeError, r"swing: SPY: RuntimeError: entry in SPY refused: positions "
+                                                  r"\$150,000 \+ this order \$70,000 would exceed 2.1x"):
+            self.run_cycle()
+        self.client.submit_order.assert_not_called()
+        self.assertIsNone(bot.state["swing_day"])           # not done: retried within the window
 
     def test_holding_the_target_places_nothing(self):
         self.client.get_all_positions.return_value = [NS(symbol="SPY", qty="437.5")]
