@@ -88,7 +88,7 @@ HEARTBEAT_URL=...
    works live: **slippage**, how much worse orders filled than the price they were decided at. The backtest assumes
    about 0.1 bps a side; its +10%/yr becomes +7.5% at 1 bps, +3% at 2 bps and nothing at about 2.7 bps. The daily
    summary shows the average of the last 20 day-trading orders and warns above `MAX_SLIPPAGE_BPS` (1.5). Close-outs
-   (15:50, kill switch) are sent without a decision price and are not in the figure.
+   are measured against the last price before they were sent, stop-outs against the stop price.
 
 ## Kill switches (the whole account, every strategy)
 
@@ -239,7 +239,7 @@ stop at Alpaca, and the kill switches only work while the bot runs.
   again at most every `ERROR_REALERT_MIN` (30) minutes while it lasts or keeps coming back. Secrets from `.env`
   are blanked out of every message and log line.
 - **Fills.** The fill stream reconnects by itself and is silent while it is down. So on every pass the bot compares
-  Alpaca's closed orders of the last day with `trades.db` and adds the fills that are missing (it tells you when it
+  Alpaca's closed orders of the last week with `trades.db` and adds the fills that are missing (it tells you when it
   had to).
 
 ## Bitcoin (BTC/USD): off, `TRADE_CRYPTO = True`

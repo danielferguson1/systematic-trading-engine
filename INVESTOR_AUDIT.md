@@ -15,7 +15,7 @@ Verification gate for every iteration (no CI exists yet):
 ## Current investment verdict: INVESTABLE, first rung only (paper now; real money through the staged gates)
 
 After 8 iterations, 2026-11-15. Every critical and high shortcoming below is closed in code and covered by
-passing tests (198, from 129), each change went through an independent review, and lint and type checks are clean.
+passing tests (205, from 129), each change went through an independent review, and lint and type checks are clean.
 
 Would I put real capital in today? **No, and not because of a defect on the list.** What stops me:
 
@@ -268,8 +268,8 @@ day-trading entry (about -6 bps, in the bot's favour) and one swing buy (about +
 
 Verified: 196 tests pass (11 new since iteration 6). Lint clean. Type gate 16.
 
-Known limit: close-outs (15:50, kill switch) are market orders with no decision price and are not in the figure.
-They are about half of the day-trading sides. The entry and rule-exit sides are measured.
+Close-outs and stop-outs were left out at first; the final review caught it and they are measured now (close-outs
+against the last price before the close was sent, stop-outs against the stop price).
 
 Re-score: **CONDITIONAL**. Every critical and high item is closed in code and covered by tests. Left: CI and type
 errors (8, medium), deployment (10, low), security leftovers (11, low), and the one thing code cannot supply: a
@@ -297,7 +297,7 @@ database, no Telegram), the first contact of the new code with the real API:
 | `kill_switch()` | no switch; high-water mark stored |
 | positions and open orders | 1 swing position (SPY) with a market value, no open orders |
 | `loop_once()` with the market closed | completed, placed nothing |
-| `reconcile_fills()` | completed, nothing missing in the last day |
+| `reconcile_fills()` (one-day window at the time) | completed, nothing missing |
 | unknown `client_order_id` lookup | `APIError` 404 |
 | swing daily bars | 310 rows to the last session, no gaps in the 220 the rules need |
 | `momentum_prepare()` on a non-session day | refuses ("not a session"), as designed |
@@ -316,6 +316,37 @@ data; reproduces the README: swing +8.8%/yr, momentum +12.0%, together +22.0%, m
 | drawdown 20% | never; the deepest was -18.5%, so the margin is 1.5 points |
 
 So the switches leave the tested behaviour almost untouched and act where the test has nothing to say.
+
+### Final review and exit-criteria audit (ECC `code-reviewer`, whole of `bot.py`)
+
+No critical or high finding. Its verdicts on the exit criteria:
+
+| question | verdict |
+|---|---|
+| Every order that adds risk goes through `submit_entry` (kill switches, exposure cap) and `send_order` (order id) | PASS. One `submit_order` call in the file, inside `send_order`; 5 entry sites, all through `submit_entry`; closes and cancels only reduce risk |
+| No exception can end the trading loop or leave it silently not trading | one gap found: an alert that could not be sent would have ended the loop. Fixed and tested. Startup failures still exit the process (visible, and the heartbeat goes quiet) |
+| No hardcoded secrets, none printable | PASS. Pattern scan of HEAD and the last 30 revisions clean; alerts and log lines are scrubbed |
+| Any other critical or high defect in `bot.py`, `swing.py`, `momentum.py`, `db.py` | none found |
+
+Its medium and low findings, all fixed and tested in the last commit:
+- Fills added by reconciliation were stamped with the time they were found, not the time they filled, which
+  could put an exit before its entry in the trade list. They carry the fill time now.
+- Reconciliation looked back one day by submission time, so a hard stop sent days earlier and filled while the
+  bot was off was missed. It looks back a week now.
+- A failing reconciliation silenced the heartbeat while the bot was trading. It is alerted once on its own and
+  the heartbeat keeps going.
+- The slippage figure left out the 15:50 close-out and stop-outs, the fills likely to slip most. `flatten()` now
+  logs side, price and order id, and the stop's order row carries its id and stop price, so both are measured.
+- A type fix had turned "account reads no equity" from an error into equity 0, which swing would have read as
+  "sell everything". The trading cycle now refuses an account that reads zero.
+- A day on which the swing decision was missed is now said out loud at the close-out.
+
+Verified after these: 205 tests pass, `ruff check .` clean, `mypy` clean on 11 files.
+
+Not done: a mutation check (switch off each guard in a scratch copy, confirm a test fails) was started and
+stopped by the machine for lack of memory; it produced no result. CI has not run. Review findings left open, all
+low: no pagination beyond 500 closed orders a week; `bot.log` and `trades.db` sit in a OneDrive folder; a
+`restore_stop` for a momentum short can be swept as a stale entry and is re-placed on the next scan.
 
 ## Conditions for real money
 

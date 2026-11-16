@@ -142,6 +142,8 @@ class Cycle(BotTestCase):
         self.assertEqual((stop.symbol, stop.side, stop.qty, stop.stop_price, stop.time_in_force),
                          ("QQQ", OrderSide.SELL, 100, 97.97, TimeInForce.GTC))   # 3% under the 101.00 fill
         self.assertTrue(stop.client_order_id.startswith("mom-stop-"))
+        row = next(c.kwargs for c in bot.db.log.call_args_list if c.kwargs.get("note") == "momentum protective stop")
+        self.assertEqual((row["order_id"], row["limit_price"]), ("o-sell", 97.97))   # so a stop-out fill is measured
         self.assertIn(30, self.state["done"])
 
     def test_hard_stop_for_a_short_is_a_buy_above_the_entry(self):

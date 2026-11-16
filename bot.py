@@ -7,6 +7,7 @@ Crypto (TRADE_CRYPTO): SMA/RSI on BTC/USD 24/7. Alpaca has no brackets for crypt
 order (re-checked every scan) and the take-profit is checked in code at each bar close.
 Qwen can only veto an SMA/RSI or crypto BUY after reading recent headlines.
 """
+import contextlib
 import csv
 import io
 import json
@@ -926,9 +927,9 @@ def ensure_momentum_stop(sym: str) -> str:
         return "already past the stop: closed"
     if not cancel_and_wait(sym, stops):
         raise RuntimeError(f"momentum: old stop in {sym} still open after its cancel; not placing a second one")
-    place_stop(sym, abs(qty), stop, exit_side, client_id=f"{MOM_PREFIX}stop-{uuid.uuid4().hex[:12]}")
-    db.log("orders", symbol=key(sym), side=exit_side.value, qty=abs(qty), stop_price=stop,
-           note="momentum protective stop")
+    order = place_stop(sym, abs(qty), stop, exit_side, client_id=f"{MOM_PREFIX}stop-{uuid.uuid4().hex[:12]}")
+    db.log("orders", symbol=key(sym), side=exit_side.value, qty=abs(qty), stop_price=stop, limit_price=stop,
+           order_id=str(order.id), note="momentum protective stop")   # limit_price: what a fill is measured against
     log.info(f"   {sym}: hard stop at ${stop:,.2f} for {abs(qty):g} (entry ${float(pos.avg_entry_price):,.2f})")
     return f"placed stop {stop:.2f}"
 
@@ -1045,9 +1046,14 @@ def flatten(symbol: str):
     If the close fails, put a stop back so the position is never left unprotected."""
     orders = open_orders(symbol)
     stop_side, stop_price = protective_stop(orders)
+    side, price = "close", None
+    with contextlib.suppress(Exception):   # for the slippage log only: a missing price never holds up a close
+        pos = trading_client.get_open_position(key(symbol))
+        side = "sell" if float(pos.qty) > 0 else "buy"
+        price = float(pos.current_price) if pos.current_price else None
     cancel_and_wait(symbol, orders)  # if one lingers, close_position fails below and the stop is restored
     try:
-        trading_client.close_position(key(symbol))
+        order = trading_client.close_position(key(symbol))
     except Exception as e:
         if position_gone(symbol):  # its own stop/target filled moments ago: nothing to protect
             db.log("orders", symbol=key(symbol), side="sell", note="close skipped: already closed")
@@ -1055,7 +1061,9 @@ def flatten(symbol: str):
             return
         restore_stop(symbol, stop_price, e, stop_side or OrderSide.SELL)
         raise
-    db.log("orders", symbol=key(symbol), side="close", note="close position")
+    mom = config.STRATEGY == "momentum" and key(symbol) == key(config.MOMENTUM_SYMBOL)
+    db.log("orders", symbol=key(symbol), side=side, limit_price=price, order_id=str(order.id),
+           note="close position" + (" (momentum)" if mom else ""))
     notify(f"[EXIT] Closing {symbol}")
 
 
@@ -1350,7 +1358,9 @@ def run_trading_cycle(clock, stocks: bool):
         check_ollama()  # sends the recovery alert once Ollama is back
 
     account = trading_client.get_account()
-    equity, last_equity = float(account.equity or 0), float(account.last_equity or 0)   # 0: loss_hit, no entries
+    equity, last_equity = float(account.equity or 0), float(account.last_equity or 0)
+    if not (equity > 0 and last_equity > 0):   # swing and momentum size on it: zero would mean "sell everything"
+        raise RuntimeError(f"account reads equity ${equity:,.2f}, yesterday ${last_equity:,.2f}: not acting on it")
     loss_hit = bool(state["kill"]) or equity <= last_equity * (1 - config.DAILY_LOSS_PCT)
     if loss_hit and not state["kill"] and state["loss_alert_day"] != now.date():
         state["loss_alert_day"] = now.date()
@@ -1457,6 +1467,10 @@ def flatten_all_once(now):
     state["flatten_day"], state["flatten_time"] = now.date(), now
     msg = f"[EOD] Closed {', '.join(closed)} before the close." if closed else "[EOD] No intraday stock positions to close."
     (notify if closed else log.info)(msg)
+    if config.SWING and state.get("swing_day") != et(now).date():
+        notify(f"[SWING] No swing decision was completed today: the bot has to be running, with fresh prices, from "
+               f"{config.SWING_RUN_MINUTES_BEFORE_CLOSE} to {config.FLATTEN_MINUTES_BEFORE_CLOSE} minutes before the "
+               f"close. Positions stay as they are until tomorrow's decision.")
 
 
 def maybe_send_daily_summary(now):
@@ -1595,6 +1609,7 @@ def setup_logging():
     log.handlers = [logging.StreamHandler(sys.stdout), file]
     log.propagate = False
     logging.getLogger("alpaca").addHandler(file)   # the SDK's own warnings: the fill stream reconnecting, say
+    logging.getLogger("alpaca").addFilter(_Scrub())
 
 
 def start_stream():
@@ -1633,12 +1648,13 @@ def report_loop_error(err: Exception):
 
 def reconcile_fills(now):
     """The fill stream reconnects by itself and says nothing while it is down, so fills can be missing from
-    trades.db with the stream thread looking alive. Each pass: for every order Alpaca closed in the last day, what
-    it says was filled beyond what trades.db holds is logged, at the price that makes the order's average right.
-    Orders filled in the last 2 minutes are left to the stream."""
+    trades.db with the stream thread looking alive. Each pass: for every closed order sent in the last week (a
+    hard stop can fill days after it was sent), what Alpaca says was filled beyond what trades.db holds is logged,
+    at the time it filled and at the price that makes the order's average right. Orders filled in the last 2
+    minutes are left to the stream."""
     orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500,
-                                                        after=now - timedelta(days=1)))
-    logged = db.filled_by_order((now - timedelta(days=2)).astimezone(timezone.utc).isoformat())
+                                                        after=now - timedelta(days=7)))
+    logged = db.filled_by_order((now - timedelta(days=9)).astimezone(timezone.utc).isoformat())
     added = 0
     for o in orders:
         filled = float(o.filled_qty or 0)
@@ -1647,7 +1663,8 @@ def reconcile_fills(now):
         have_qty, have_value = logged.get(str(o.id), (0.0, 0.0))
         missing = filled - have_qty
         if missing > 1e-9:
-            db.log("fills", symbol=key(o.symbol), side=getattr(o.side, "value", o.side), qty=missing,
+            db.log("fills", ts=o.filled_at.astimezone(timezone.utc).isoformat(),   # in order with the other fills
+                   symbol=key(o.symbol), side=getattr(o.side, "value", o.side), qty=missing,
                    price=(filled * float(o.filled_avg_price) - have_value) / missing, order_id=str(o.id),
                    event="reconciled", client_id=o.client_order_id or "")
             added += 1
@@ -1682,7 +1699,11 @@ def main():
                 except Exception as e:   # fills are a log, not a trading input: never hold the loop up for them
                     notify(f"[!] The fill stream could not be restarted ({type(e).__name__}: {e}).")
             loop_once()
-            reconcile_fills(datetime.now(timezone.utc))
+            try:   # the fill log is not a trading input: its failure is alerted, and the heartbeat still says "alive"
+                reconcile_fills(datetime.now(timezone.utc))
+                state["symbol_errors"].pop("fill reconciliation", None)
+            except Exception as e:
+                report_symbol_error("fill reconciliation", e)
             heartbeat()
             if sleep_with_key_listener(seconds_until_next_bar()):
                 break

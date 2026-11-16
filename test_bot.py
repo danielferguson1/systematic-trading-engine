@@ -176,6 +176,29 @@ class Flatten(BotTestCase):
             bot.flatten("AAPL")
         self.assertIn("UNPROTECTED", self.notes[-1])
 
+    def test_a_close_is_logged_with_its_side_price_and_order_id(self):
+        self.client.close_position.side_effect = None
+        self.client.close_position.return_value = NS(id="c-1")
+        self.client.get_open_position.return_value = NS(qty="-7", current_price="101.5")   # a short: closed by a buy
+        bot.flatten("AAPL")
+        row = bot.db.log.call_args.kwargs   # what the slippage figure needs to count this fill
+        self.assertEqual((row["side"], row["limit_price"], row["order_id"], row["note"]),
+                         ("buy", 101.5, "c-1", "close position"))
+        self.client.get_orders.side_effect = None
+        self.client.get_orders.return_value = []
+        with mock.patch.multiple(bot.config, STRATEGY="momentum", MOMENTUM_SYMBOL="AAPL"):
+            bot.flatten("AAPL")
+        self.assertEqual(bot.db.log.call_args.kwargs["note"], "close position (momentum)")
+
+    def test_a_close_goes_ahead_when_the_price_cannot_be_read(self):
+        self.client.close_position.side_effect = None
+        self.client.close_position.return_value = NS(id="c-1")
+        self.client.get_open_position.side_effect = ConnectionError("timeout")
+        bot.flatten("AAPL")
+        self.client.close_position.assert_called_once_with("AAPL")
+        row = bot.db.log.call_args.kwargs
+        self.assertEqual((row["side"], row["limit_price"]), ("close", None))
+
 
 class SymbolErrors(BotTestCase):
     def test_same_error_alerts_once_until_cleared(self):
@@ -559,13 +582,14 @@ PING = "https://hc.example/ping/secret-uuid"
 
 
 class MainLoop(BotTestCase):
-    def run_main(self, passes, alive=(True,), url=PING):
+    def run_main(self, passes, alive=(True,), url=PING, reconcile=None):
         """main() for len(passes) loop passes (each None or an exception to raise). Returns (naps, pings, starts)."""
         threads = [mock.Mock(**{"is_alive.return_value": a}) for a in alive]
         threads += [threads[-1]] * len(passes)
         env = {"HEARTBEAT_URL": url} if url else {}
         with mock.patch.object(bot, "loop_once", side_effect=passes), \
-                mock.patch.object(bot, "setup_logging"), mock.patch.object(bot, "reconcile_fills"), \
+                mock.patch.object(bot, "setup_logging"), \
+                mock.patch.object(bot, "reconcile_fills", side_effect=reconcile), \
                 mock.patch.object(bot, "start_stream", side_effect=[(mock.Mock(), t) for t in threads]) as starts, \
                 mock.patch.object(bot, "key_pressed", return_value=False), \
                 mock.patch.object(bot, "seconds_until_next_bar", return_value=300), \
@@ -601,6 +625,12 @@ class MainLoop(BotTestCase):
         naps, _, _ = self.run_main([flaky, None, flaky, None, flaky, None])        # good passes in between
         self.assertEqual(naps, [60, 300, 60, 300, 60, 300])
         self.assertEqual(sum("ReadTimeout" in n for n in self.notes), 1)
+
+    def test_a_failing_fill_reconciliation_is_alerted_once_and_the_heartbeat_keeps_going(self):
+        naps, ping, _ = self.run_main([None, None, None], reconcile=RuntimeError("no fill price"))
+        self.assertEqual(naps, [300, 300, 300])                                    # trading pace, not error pace
+        self.assertEqual(ping.call_count, 3)                                       # the bot is alive and says so
+        self.assertEqual(sum("fill reconciliation: RuntimeError: no fill price" in n for n in self.notes), 1)
 
     def test_an_alert_that_cannot_be_sent_does_not_end_the_loop(self):
         with mock.patch.object(bot, "report_loop_error", side_effect=UnicodeError("bad text")), \
@@ -668,6 +698,7 @@ class Reconcile(BotTestCase):
         added = {c.kwargs["order_id"]: c.kwargs for c in bot.db.log.call_args_list if c.args == ("fills",)}
         self.assertEqual(set(added), {"whole", "part"})
         self.assertEqual((added["whole"]["qty"], added["whole"]["price"], added["whole"]["side"]), (100, 500.0, "buy"))
+        self.assertEqual(added["whole"]["ts"], "2026-11-06T15:50:00+00:00")   # when it filled, not when it was found
         self.assertEqual((added["part"]["qty"], added["part"]["event"]), (40, "reconciled"))
         self.assertAlmostEqual(added["part"]["price"], 501.5)   # 60 @ 499.00 + 40 @ 501.50 = 100 @ 500.00
         self.assertIn("2 fill(s) were missing from trades.db", self.notes[-1])

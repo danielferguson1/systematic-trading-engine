@@ -281,6 +281,26 @@ class Chokepoint(KillCase):
                 bot.submit_entry(NS(symbol="QQQ", qty=qty), price)
         self.client.submit_order.assert_not_called()
 
+    def test_the_trading_cycle_refuses_an_account_that_reads_zero(self):
+        # swing and momentum size on equity: zero would read as "target nothing" and sell every position
+        self.client.get_all_positions.return_value = [SPY]
+        for equity, last in (("0", "100000"), (None, "100000"), ("100000", "0")):
+            self.client.get_account.return_value = NS(equity=equity, last_equity=last)
+            with self.assertRaisesRegex(RuntimeError, "not acting on it"):
+                bot.run_trading_cycle(self.clock(), stocks=True)
+        self.client.close_position.assert_not_called()
+        self.client.submit_order.assert_not_called()
+
+    def test_a_day_without_a_swing_decision_is_said_out_loud_at_the_close_out(self):
+        bot.state["swing_day"] = None
+        self.addCleanup(bot.state.pop, "swing_day", None)
+        bot.flatten_all_once(AT_1100)
+        self.assertIn("[SWING] No swing decision was completed today", self.notes[-1])
+        self.notes.clear()
+        bot.state.update(flatten_day=None, swing_day=AT_1100.date())
+        bot.flatten_all_once(AT_1100)
+        self.assertEqual(self.notes, [])
+
     def test_no_entry_when_the_account_cannot_be_read(self):
         self.client.get_account.side_effect = TimeoutError("read timed out")
         with self.assertRaises(TimeoutError):
@@ -303,6 +323,14 @@ class Store(unittest.TestCase):
             db.put("peak_equity", 101000.0)   # overwrite, not a second row
             db.init()                          # a restart
             self.assertEqual(db.get("peak_equity"), "101000.0")
+
+    def test_filled_by_order_sums_quantity_and_value_since_a_date(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(db, "DB_PATH", Path(tmp) / "t.db"):
+            db.init()
+            db.log("fills", symbol="QQQ", side="buy", qty=60, price=499.0, order_id="a", ts="2026-11-06T15:00:00+00:00")
+            db.log("fills", symbol="QQQ", side="buy", qty=40, price=501.5, order_id="a", ts="2026-11-06T15:00:01+00:00")
+            db.log("fills", symbol="SPY", side="buy", qty=1, price=600.0, order_id="old", ts="2026-10-01T15:00:00+00:00")
+            self.assertEqual(db.filled_by_order("2026-11-01"), {"a": (100.0, 60 * 499.0 + 40 * 501.5)})
 
     def test_priced_orders_are_the_momentum_and_swing_orders_with_a_decision_price(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(db, "DB_PATH", Path(tmp) / "t.db"):

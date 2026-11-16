@@ -114,6 +114,15 @@ class Metrics(unittest.TestCase):
         self.assertEqual(metrics.slippage_line("x", [1.0, 3.0]),
                          "x: +2.0 bps a side on average over 2 orders (worst +3.0)")
 
+    def test_slippage_of_short_entries_stop_outs_and_close_outs(self):
+        orders = [("s", "sell", 100.0, "entry: momentum short"),       # shorted at 100.05: better than decided
+                  ("t", "sell", 97.0, "momentum protective stop"),      # stopped out at 96.90, through the stop
+                  ("c", "buy", 99.0, "close position (momentum)")]      # the short closed at 99.02 at 15:50
+        fills = [("QQQ", "sell", 10, 100.05, "s"), ("QQQ", "sell", 10, 96.90, "t"), ("QQQ", "buy", 10, 99.02, "c")]
+        for (_, bps), want in zip(metrics.slippage(orders, fills), [-5.0, 0.10 / 97 * 1e4, 0.02 / 99 * 1e4],
+                                  strict=True):
+            self.assertAlmostEqual(bps, want, places=6)
+
     def test_drawdown(self):
         eq = pd.Series([100, 120, 90, 130], index=pd.date_range("2026-01-01", periods=4, tz="UTC"))
         self.assertAlmostEqual(metrics.summarize(eq, [])["max_drawdown"], -0.25)
