@@ -55,17 +55,19 @@ The two parts complement each other: day trading is flat overnight and goes shor
 | `test_*.py` | Unit tests; offline, partly on real AAPL bars in `fixtures/` |
 | `pyproject.toml`, `.github/` | Lint (`ruff check .`) and type (`mypy`) settings; the same checks plus the tests in CI. `pip install -r requirements-dev.txt` installs both |
 | `mutation_check.py` | Proof that the safety checks are tested: switches each kill switch, cap and stop rule off in a temporary copy and confirms a test fails (about 4 minutes) |
-| `INVESTOR_AUDIT.md` | Due-diligence audit of 2026-11-15: what was wrong, what was fixed, and the conditions for real money |
+| `INVESTOR_AUDIT.md` | Due-diligence audit of 2026-11-15: what was wrong, what was fixed, and the conditions for real money. Kept locally, not in the repository (git-ignored since 2026-11-16) |
 
 ## Setup
 
 ```
 pip install -r requirements.txt
-ollama pull qwen2.5:7b      # only needed for STRATEGY = "sma_rsi" or TRADE_CRYPTO
+ollama pull qwen3.5:4b      # only needed for STRATEGY = "sma_rsi" or TRADE_CRYPTO
 ```
 
-`.env`:
+`.env` (`.env.example` is a template):
 ```
+# optional: the Ollama model for the news veto (default qwen3.5:4b; asked with thinking off, kept loaded 15 minutes)
+QWEN_MODEL=qwen3.5:4b
 ALPACA_API_KEY=...
 ALPACA_SECRET_KEY=...
 # earnings calendar for sma_rsi (free key from alphavantage.co; without it the earnings check is off)

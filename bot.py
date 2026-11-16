@@ -367,10 +367,13 @@ an exchange hack or outage, or a sharp breaking-news move. Ordinary news is not 
 
 Respond ONLY with JSON: {{"veto": true or false, "reason": "short reason"}}"""
     resp = requests.post(f"{config.OLLAMA_HOST}/api/generate",
-                         json={"model": config.OLLAMA_MODEL, "prompt": prompt, "format": "json", "stream": False},
+                         json={"model": config.OLLAMA_MODEL, "prompt": prompt, "format": "json", "stream": False,
+                               "think": False,   # Qwen 3 reasons before it answers unless told not to: seconds lost
+                               "keep_alive": config.OLLAMA_KEEP_ALIVE},
                          timeout=60)
     resp.raise_for_status()
-    answer = json.loads(resp.json()["response"])
+    # a reasoning block that got through anyway is cut out before the answer is read
+    answer = json.loads(re.sub(r"<think>.*?</think>", "", resp.json()["response"], flags=re.DOTALL))
     if not isinstance(answer.get("veto"), bool):
         raise ValueError(f"bad LLM answer: {answer}")
     news_check_status(None)

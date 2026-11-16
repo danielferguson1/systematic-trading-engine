@@ -1,6 +1,11 @@
 """All tunable settings in one place. Shared by bot.py, backtest.py and report.py."""
+import os
 from pathlib import Path
+
 from alpaca.data.enums import DataFeed
+from dotenv import load_dotenv
+
+load_dotenv()   # here, not only in bot.py: config is imported before bot.py reads .env
 
 # Swing (on by default): index ETFs held for days to months, decided once a day near the close (swing.py).
 # Backtest 2016-10 .. 2026-11 on daily bars, 2 bps/side, idle cash earning nothing: +9.0%/yr, worst drawdown -15%,
@@ -77,7 +82,9 @@ CRYPTO_MIN_ORDER_USD = 10
 # Qwen news veto (code decides trades; the LLM can only block a BUY)
 USE_LLM_VETO = True
 OLLAMA_HOST = "http://localhost:11434"
-OLLAMA_MODEL = "qwen2.5:7b"
+OLLAMA_MODEL = os.getenv("QWEN_MODEL", "qwen3.5:4b")    # set QWEN_MODEL in .env to change it
+OLLAMA_KEEP_ALIVE = "15m"   # Ollama keeps the model in memory this long after each answer (scans are 5 minutes
+                            # apart), so the next check does not wait for the model to load
 
 # Earnings calendar (Alpha Vantage, free key in .env as ALPHAVANTAGE_API_KEY; one request a day).
 # Stocks reporting today are skipped. Fails closed like the Qwen check: if the calendar can't be read,

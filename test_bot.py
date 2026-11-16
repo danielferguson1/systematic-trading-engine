@@ -146,6 +146,49 @@ class OllamaAlert(BotTestCase):
         self.assertIn("not pulled", self.notes[0])
 
 
+class NewsVeto(BotTestCase):
+    NOW = datetime(2026, 11, 6, 15, 0, tzinfo=timezone.utc)
+
+    def ask(self, response):
+        """llm_news_veto with one headline and Ollama answering `response`: (result, the request sent)."""
+        article = NS(created_at=self.NOW, headline="Apple cuts guidance")
+        reply = mock.Mock(json=lambda: {"response": response})
+        with mock.patch.object(bot, "news_client") as news, \
+                mock.patch.object(bot.requests, "post", return_value=reply) as post:
+            news.get_news.return_value.data = {"news": [article]}
+            return bot.llm_news_veto("AAPL", self.NOW), post.call_args
+
+    def test_asks_the_configured_model_without_thinking_and_keeps_it_loaded(self):
+        result, call = self.ask('{"veto": true, "reason": "guidance cut"}')
+        self.assertEqual(result, (True, "guidance cut"))
+        self.assertEqual(call.args[0], f"{bot.config.OLLAMA_HOST}/api/generate")
+        sent = call.kwargs["json"]
+        self.assertEqual(sent["model"], bot.config.OLLAMA_MODEL)
+        self.assertIs(sent["think"], False)
+        self.assertEqual(sent["keep_alive"], "15m")
+        self.assertEqual((sent["format"], sent["stream"]), ("json", False))
+        self.assertIn("Apple cuts guidance", sent["prompt"])
+
+    def test_a_reasoning_block_is_cut_out_before_the_answer_is_read(self):
+        result, _ = self.ask('<think>\nheadlines look {"veto": true}\n</think>\n{"veto": false, "reason": "ordinary"}')
+        self.assertEqual(result, (False, "ordinary"))
+
+    def test_an_answer_that_is_not_a_clear_yes_or_no_raises(self):   # the caller skips the BUY on any exception
+        for bad in ('{"veto": "no"}', '{"reason": "fine"}', "<think>never closed", "not json", "[]"):
+            with self.subTest(bad), self.assertRaises((ValueError, AttributeError)):
+                self.ask(bad)
+
+    def test_the_model_comes_from_QWEN_MODEL_in_the_environment(self):
+        import importlib
+        self.addCleanup(importlib.reload, bot.config)   # back to the real setting after the patch below is gone
+        with mock.patch.dict(os.environ, {"QWEN_MODEL": "some-model:1b"}):
+            self.assertEqual(importlib.reload(bot.config).OLLAMA_MODEL, "some-model:1b")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("QWEN_MODEL", None)
+            with mock.patch("dotenv.load_dotenv"):   # the default, whatever the local .env says
+                self.assertEqual(importlib.reload(bot.config).OLLAMA_MODEL, "qwen3.5:4b")
+
+
 class Flatten(BotTestCase):
     def setUp(self):
         super().setUp()
