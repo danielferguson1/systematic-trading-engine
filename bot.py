@@ -1156,8 +1156,9 @@ def cancel_stale_entries(orders, now: datetime) -> list:
     """Cancel entry orders unfilled after ENTRY_TIMEOUT_MIN. Returns the entries still pending."""
     pending = []
     for o in orders:
-        if o.side != OrderSide.BUY or (is_mom(o) and getattr(o, "stop_price", None)):
-            continue   # sells aren't entries, and neither is a momentum short's hard stop (a BUY)
+        if o.side != OrderSide.BUY or (getattr(o, "stop_price", None) and not is_orb(o)):
+            continue   # sells aren't entries, and neither is a short's protective stop (a BUY stop; only ORB enters
+            # on stop orders), whichever path placed it: the hard stop, or flatten() putting one back
         if is_orb(o):          # ORB entries wait for their trigger all day; the EOD close-out cancels them
             pending.append(o)
             continue
@@ -1546,6 +1547,15 @@ def check_config():
                          "conditions in INVESTOR_AUDIT.md.")
     if config.STRATEGY not in ("none", "orb", "sma_rsi", "momentum"):
         raise SystemExit(f"config.STRATEGY must be 'none', 'orb', 'sma_rsi' or 'momentum', not {config.STRATEGY!r}")
+    # a slip in one of these would switch a protection off without a word: a daily kill at "3" never fires
+    for name, most in (("KILL_DAILY_LOSS_PCT", 0.2), ("KILL_DRAWDOWN_PCT", 0.5), ("MAX_GROSS_EXPOSURE", 4.0),
+                       ("MOMENTUM_SIZE", 4.0)):
+        if not 0 < getattr(config, name) <= most:   # also refuses NaN
+            raise SystemExit(f"config.{name} is {getattr(config, name)!r}: it must be above 0 and at most {most:g} "
+                             f"(a fraction: 3% is written 0.03)")
+    if not 0 <= config.MOMENTUM_STOP_PCT <= 0.2:   # beyond that the stop price is one Alpaca refuses: no stop at all
+        raise SystemExit(f"config.MOMENTUM_STOP_PCT is {config.MOMENTUM_STOP_PCT!r}: it must be 0 (no hard stop) or "
+                         f"a fraction up to 0.2 (3% is written 0.03)")
     if config.STRATEGY == "momentum" and config.MOMENTUM_SYMBOL in swing_symbols():
         raise SystemExit(f"{config.MOMENTUM_SYMBOL} is both MOMENTUM_SYMBOL and a swing symbol: an account holds one "
                          f"position per symbol, so take it out of SWING_DIP_SYMBOLS / SWING_TREND_SYMBOL")
@@ -1553,6 +1563,21 @@ def check_config():
         raise SystemExit("SWING_TREND_WEIGHT + SWING_DIP_WEIGHT is over 1: the swing rules would need margin")
     if config.SWING and config.SWING_RUN_MINUTES_BEFORE_CLOSE <= config.FLATTEN_MINUTES_BEFORE_CLOSE:
         raise SystemExit("SWING_RUN_MINUTES_BEFORE_CLOSE must be more than FLATTEN_MINUTES_BEFORE_CLOSE")
+
+
+def single_instance():
+    """Refuse to start while another copy runs from this folder (a scheduled restart on top of a start by hand):
+    two bots on one account would cancel each other's stops and close each other's positions. Returns the locked
+    file; Windows frees the lock when the process ends, however it ends.
+    shortcut: per folder, not per Alpaca account. A second copy of the folder with the same keys is not seen."""
+    lock = open(config.LOCK_PATH, "a")   # stays open for the life of the process
+    try:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        lock.close()
+        raise SystemExit(f"Another copy of the bot is already running from this folder ({config.LOCK_PATH.name} is "
+                         f"locked). Stop that one first.") from None
+    return lock
 
 
 def startup_banner() -> str:
@@ -1676,6 +1701,7 @@ def reconcile_fills(now):
 def main():
     setup_logging()
     check_config()
+    lock = single_instance()
     db.init()
     stream, thread = start_stream()
 
@@ -1720,6 +1746,7 @@ def main():
 
     stream.stop()
     notify("=== Bot stopped ===")
+    lock.close()
 
 
 if __name__ == "__main__":

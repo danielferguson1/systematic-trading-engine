@@ -19,6 +19,7 @@ ONE_OF = "if order.status in DEAD or not same:"
 HISTORY = "if len(recent) < need or recent.isna().any() or recent.index[-1].date() != prev_session:"
 PRICE = "elif trade is None or float(trade.price) <= 0 or now - trade.timestamp > timedelta(minutes=15):"
 GUARDING = 'guarding = is_mom(o) and getattr(o, "stop_price", None) and key(o.symbol) in held'
+SWEEP = '(getattr(o, "stop_price", None) and not is_orb(o))'
 
 # (what goes wrong without the guard, file, the guard as written, the same line with the guard off)
 MUTANTS = [
@@ -94,7 +95,8 @@ MUTANTS = [
     ("mom: non-session accepted", B, "if not cal or cal[-1].date != today:", "if cal and False:"),
     ("mom: stop on the wrong side", M, "(1 - pct if qty > 0 else 1 + pct)", "(1 + pct if qty > 0 else 1 - pct)"),
     ("mom: long without clearing VWAP", M, "if price > max(upper, vwap):", "if price > min(upper, vwap):"),
-    ("sweep: momentum stop cancelled as a stale entry", B, '(is_mom(o) and getattr(o, "stop_price", None))', "False"),
+    ("sweep: a short's stop cancelled as a stale entry", B, SWEEP, "False"),
+    ("sweep: an ORB stop entry no longer counted as pending", B, SWEEP, '(getattr(o, "stop_price", None))'),
     ("eod: guarding stop cancelled early", B, GUARDING, "guarding = False"),
     ("eod: orphan stop kept", B, GUARDING, 'guarding = is_mom(o) and getattr(o, "stop_price", None)'),
     ("eod: swing positions closed too", B, "if p.asset_class != AssetClass.CRYPTO and key(p.symbol) not in keep]",
@@ -123,6 +125,11 @@ MUTANTS = [
     ("http: no timeout", B, 'kwargs["timeout"] = config.HTTP_TIMEOUT', "pass"),
     ("http: POST retried blind", B, 'allowed_methods=frozenset({"GET"})', 'allowed_methods=frozenset({"GET", "POST"})'),
     ("config: ALPACA_PAPER=false accepted", B, 'not in ("true", "1", "yes"):', 'not in ("true", "1", "yes", "false"):'),
+    ("config: a risk setting out of bounds accepted", B, "if not 0 < getattr(config, name) <= most:", "if False:"),
+    ("config: a stop distance out of bounds accepted", B, "if not 0 <= config.MOMENTUM_STOP_PCT <= 0.2:", "if False:"),
+    ("start: a second copy is not refused", B, "        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)",
+     "        pass"),
+    ("start: the lock is never taken", B, "    lock = single_instance()\n", "    lock = open(os.devnull)\n"),
     ("loop: a failed alert ends the loop", B, "            except Exception:   # an alert that can't be sent",
      "            except ZeroDivisionError:"),
     ("log: secrets not scrubbed", B, 'text = text.replace(value, "***")', "pass"),

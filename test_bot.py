@@ -1,7 +1,9 @@
 """Order-handling tests with Alpaca mocked out. Nothing here touches the network or trades.db."""
 import os
+import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
@@ -21,7 +23,7 @@ class BotTestCase(unittest.TestCase):
         self.client = mock.Mock()
         self.notes = []
         for target, new in (("trading_client", self.client), ("db", mock.Mock()),
-                            ("notify", self.notes.append), ("time", mock.Mock()),
+                            ("notify", self.notes.append), ("time", mock.Mock()), ("single_instance", mock.Mock()),
                             ("earnings_calendar", mock.Mock(return_value={}))):
             patcher = mock.patch.object(bot, target, new)
             patcher.start()
@@ -326,7 +328,9 @@ class StaleEntries(BotTestCase):
         now = datetime(2026, 11, 6, 15, tzinfo=timezone.utc)
         stop = NS(id="s", symbol="QQQ", side=OrderSide.BUY, client_order_id="mom-stop-abc", stop_price="510",
                   submitted_at=now - timedelta(hours=2), created_at=None)
-        self.assertEqual(bot.cancel_stale_entries([stop], now), [])   # neither cancelled nor counted as pending
+        restored = NS(id="r", symbol="QQQ", side=OrderSide.BUY, client_order_id="bot-1f", stop_price="510",
+                      submitted_at=now - timedelta(hours=2), created_at=None)   # put back by flatten(): no mom- id
+        self.assertEqual(bot.cancel_stale_entries([stop, restored], now), [])   # not cancelled, not pending
         self.client.cancel_order_by_id.assert_not_called()
 
 
@@ -524,6 +528,16 @@ class SendOrder(BotTestCase):
             self.assertRegex(call.args[0].client_order_id, r"^bot-[0-9a-f]{32}$")
 
 
+class SingleInstance(unittest.TestCase):
+    def test_a_second_copy_refuses_to_start_until_the_first_is_gone(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bot.config, "LOCK_PATH", Path(tmp) / "bot.lock"):
+            first = bot.single_instance()
+            with self.assertRaisesRegex(SystemExit, "Another copy of the bot is already running"):
+                bot.single_instance()
+            first.close()                      # the first bot stops, or dies: Windows frees its lock
+            bot.single_instance().close()
+
+
 class Transport(unittest.TestCase):
     """The real clients (BotTestCase is not used: it swaps them for mocks)."""
 
@@ -651,6 +665,11 @@ class MainLoop(BotTestCase):
         once.assert_called_once()
         self.assertTrue(any("could not be restarted (OSError: no network)" in n for n in self.notes))
 
+
+    def test_startup_takes_the_single_instance_lock_and_gives_it_back_at_the_end(self):
+        self.run_main([None])
+        bot.single_instance.assert_called_once_with()
+        bot.single_instance.return_value.close.assert_called_once_with()
 
     def test_without_a_heartbeat_url_nothing_is_pinged_and_the_startup_says_so(self):
         _, ping, _ = self.run_main([None], url=None)

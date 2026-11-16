@@ -138,3 +138,4 @@ ERROR_REALERT_MIN = 30          # a main-loop error that lasts is alerted again 
 
 DB_PATH = Path(__file__).with_name("trades.db")
 LOG_PATH = Path(__file__).with_name("bot.log")   # everything the console shows, time-stamped; rotates at 5 MB
+LOCK_PATH = Path(__file__).with_name("bot.lock")    # locked while the bot runs: a second copy refuses to start

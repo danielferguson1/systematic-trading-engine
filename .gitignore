@@ -3,3 +3,4 @@
 HALT
 *.log*
 __pycache__/
+bot.lock

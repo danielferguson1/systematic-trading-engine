@@ -67,11 +67,11 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | 10 | LOW | Ops | Windows-only (`msvcrt`), runs on a desktop inside OneDrive (SQLite file is cloud-synced; sleep kills the bot). | open, accepted (low). Mitigated by the hard stop, heartbeat and log file |
 | 11 | LOW | Security | Clean today: `.env` is git-ignored and was never committed, no key-shaped strings in git history, Telegram token kept out of error text, `paper=True` hard-coded. `ALPACA_PAPER` in `.env` is read by nothing (misleading). No dependency hashes. | **fixed, iterations 7-8** (secrets scrubbed from logs and alerts; `ALPACA_PAPER=false` refused). Dependency hashes: open, low |
 | 12 | HIGH | Verification | Found in the re-audit of 2026-11-16. "Verified by passing tests" was itself unverified: with 7 of 74 money guards switched off, every test still passed (among them the exposure cap on swing buys and the refusal to flip after a partly filled close). The lint and type tools were not installed on the machine and not pinned anywhere, so the gate could not be re-run. | **fixed, iteration 9** |
-| 13 | HIGH | Risk | Risk settings are never validated. A slip such as `KILL_DAILY_LOSS_PCT = 3` (meant as 3%) switches the daily kill off without a word; `MOMENTUM_STOP_PCT = 3` asks Alpaca for a stop at a negative price, so the position has none. | open |
-| 14 | MEDIUM | Execution | Nothing stops two copies of the bot on one account (a Task Scheduler restart plus a start by hand). Each would cancel the other's stops and close the other's positions. | open |
+| 13 | HIGH | Risk | Risk settings are never validated. A slip such as `KILL_DAILY_LOSS_PCT = 3` (meant as 3%) switches the daily kill off without a word; `MOMENTUM_STOP_PCT = 3` asks Alpaca for a stop at a negative price, so the position has none. | **fixed, iteration 10** |
+| 14 | MEDIUM | Execution | Nothing stops two copies of the bot on one account (a Task Scheduler restart plus a start by hand). Each would cancel the other's stops and close the other's positions. | **fixed, iteration 10** (per folder) |
 | 15 | HIGH | Costs | The stop condition this audit sets for day trading (measured slippage above what the backtest can bear) is only a line in a daily message. Unattended, the bot keeps day trading at a measured loss. | open |
-| 16 | LOW | Execution | A stop put back for a day-trading short after a failed close is cancelled as a "stale entry" 10 minutes later and placed again in the same pass. | open |
-| 17 | MEDIUM | Risk | Real money only: the drawdown switch reads a withdrawal as a loss. Withdrawing 20% of the account would liquidate everything. | open: a procedure, not code (conditions for real money) |
+| 16 | LOW | Execution | A stop put back for a day-trading short after a failed close is cancelled as a "stale entry" 10 minutes later and placed again in the same pass. | **fixed, iteration 10** |
+| 17 | MEDIUM | Risk | Real money only: the drawdown switch reads a withdrawal as a loss. Withdrawing 20% of the account would liquidate everything. | **closed by a procedure, iteration 10** (README, "Kill switches"); not code |
 
 ## Iteration log
 
@@ -399,6 +399,25 @@ caught. Coverage of `bot.py` by line: 83%; most of the rest is ORB, SMA/RSI, cry
 
 Re-score: **CONDITIONAL**. 13 and 15 are high and open.
 
+### Iteration 10 (2026-11-16): no setting can disarm a protection; one bot per folder. Shortcomings 13, 14, 16 fixed.
+
+What changed (`bot.py`, `config.py`, `.gitignore`, `README.md`):
+- `check_config()` refuses to start unless `KILL_DAILY_LOSS_PCT` is above 0 and at most 0.2, `KILL_DRAWDOWN_PCT`
+  at most 0.5, `MAX_GROSS_EXPOSURE` and `MOMENTUM_SIZE` at most 4, and `MOMENTUM_STOP_PCT` is 0 (off, on purpose)
+  or at most 0.2. NaN is refused. The message names the setting and says that 3% is written 0.03.
+- `single_instance()` locks the file `bot.lock` at startup. A second copy started from the same folder exits with
+  a message. Windows frees the lock when the process ends, however it ends. Limit, stated in the code: it is per
+  folder, not per Alpaca account.
+- `cancel_stale_entries()` leaves every BUY stop order alone unless it is an ORB entry, so the stop `flatten()`
+  puts back for a short after a failed close is no longer cancelled and placed again.
+- Shortcoming 17 gets a procedure in the README (reset the high-water mark around a withdrawal), not code:
+  reading cash transfers from Alpaca would be new API surface, untestable on paper, for a real-money-only case.
+
+Verified: 213 tests pass (3 new, 2 sharpened), `ruff check .` and `mypy` clean, `python mutation_check.py`: 79 of
+79 caught (5 new guards).
+
+Re-score: **CONDITIONAL**. One high item is open: 15.
+
 ## Conditions for real money
 
 The code trades the paper account only, on purpose. These are the gates I would hold it to before changing that.
@@ -439,14 +458,15 @@ the "together" figure needs 2x intraday margin.
 
 ## Next Self-Generated Prompt
 
-For iteration 10 (shortcomings 13, 14, 16):
+For iteration 11 (shortcoming 15):
 
-> In `bot.py`, make a wrong setting or a second copy impossible to run with, and test each case.
-> 1. `check_config()` refuses to start unless `KILL_DAILY_LOSS_PCT`, `KILL_DRAWDOWN_PCT`, `MAX_GROSS_EXPOSURE` and
->    `MOMENTUM_SIZE` are above 0 and inside a sane upper bound, and `MOMENTUM_STOP_PCT` is 0 (off) or a fraction no
->    larger than 0.2. The message names the setting, its value, and that 3% is written 0.03. NaN is refused.
-> 2. `single_instance()` takes an exclusive lock on a `bot.lock` file at startup (Windows `msvcrt.locking`, already
->    imported) and refuses to start if another copy holds it. The lock goes when the process dies, however it dies.
-> 3. `cancel_stale_entries()` never treats a BUY stop order as an entry unless it is an ORB entry.
-> Add each new guard to `mutation_check.py`; the gate must pass with every guard caught.
+> Make day trading stop itself when its measured cost says the edge is gone; today that is only a warning line.
+> 1. `config.py`: `SLIPPAGE_STOP_BPS = 2.7` (the cost at which the backtest has nothing left), `SLIPPAGE_STOP_ORDERS
+>    = 40`, `SLIPPAGE_SINCE = ""` (only orders from this date count; the owner sets it to start a fresh measurement).
+> 2. `bot.py`, at every day-trading decision: if at least 40 day-trading orders have filled since `SLIPPAGE_SINCE`
+>    and the last 40 averaged more than 2.7 bps worse than the price they were decided at, the target is flat. A
+>    position still open is closed by the normal exit; no new one is opened; one alert a day says why and how to
+>    resume. Swing is not touched. Fewer than 40 orders, or `SLIPPAGE_STOP_BPS = 0`: no effect.
+> 3. Tests: below the count, at the limit, above it while holding (exit) and while flat (no order), the restart
+>    date. Add the guard to `mutation_check.py`; the gate must pass with every guard caught.
 

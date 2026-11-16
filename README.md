@@ -102,8 +102,16 @@ trading as well.
 | drawdown | equity is `KILL_DRAWDOWN_PCT` (20%) below its high-water mark (the worst backtested drawdown is -18.5%) | writes the file `HALT` next to `bot.py`, cancels every order, closes every position (swing included), places nothing |
 | manual | you create a file named `HALT` next to `bot.py` (`type nul > HALT`) | the same as the drawdown switch, within one loop (5 minutes at most) |
 
-To trade again after a halt, delete `HALT`. The drawdown is then measured from the equity on the day you delete it. A withdrawal
-lowers equity like a loss does: after one, expect the switches to fire, and delete `HALT` once you have checked.
+To trade again after a halt, delete `HALT`. The drawdown is then measured from the equity on the day you delete it.
+
+A withdrawal lowers equity like a loss does, and a drawdown halt sells everything. To withdraw without that: stop
+the bot, withdraw, run `python -c "import db; db.put('peak_equity', 0)"` (the high-water mark starts again from the
+new equity), start the bot. A withdrawal of 3% or more can still fire the daily loss switch on the day Alpaca books
+it: no day trading that day, nothing is sold.
+
+The bot refuses to start if a kill-switch, exposure, size or hard-stop setting is outside sane bounds (a daily kill
+written `3` instead of `0.03` would never fire), and while another copy is already running from this folder
+(`bot.lock`): two bots on one account would cancel each other's stops.
 Every order that adds risk goes through one function (`submit_entry` in `bot.py`), which refuses while a switch is on.
 It also refuses an entry that would take all positions, long and short, above `MAX_GROSS_EXPOSURE` (2.1) times
 equity: swing plus day trading is 2x by design, and Alpaca would lend up to 4x. A refused entry is alerted, not

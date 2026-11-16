@@ -405,6 +405,18 @@ class Wiring(BotTestCase):
         with mock.patch.object(config, "SWING_DIP_SYMBOLS", ("SPY", "QQQ")), self.assertRaises(SystemExit):
             bot.check_config()
 
+    def test_a_risk_setting_that_would_switch_a_protection_off_refuses_to_start(self):
+        nan = float("nan")
+        for name, bad in (("KILL_DAILY_LOSS_PCT", 3), ("KILL_DAILY_LOSS_PCT", 0), ("KILL_DRAWDOWN_PCT", 20),
+                          ("KILL_DRAWDOWN_PCT", nan), ("MAX_GROSS_EXPOSURE", 0), ("MAX_GROSS_EXPOSURE", 21),
+                          ("MOMENTUM_SIZE", -1), ("MOMENTUM_SIZE", 10), ("MOMENTUM_STOP_PCT", 3),
+                          ("MOMENTUM_STOP_PCT", -0.03), ("MOMENTUM_STOP_PCT", nan)):   # "3" meant as 3%, and the like
+            with mock.patch.object(config, name, bad), self.assertRaisesRegex(SystemExit, f"config.{name} is"):
+                bot.check_config()
+        # the audit's stage-1 settings, and the hard stop switched off on purpose, are fine
+        with mock.patch.multiple(config, MOMENTUM_STOP_PCT=0, MOMENTUM_SIZE=0.5, KILL_DRAWDOWN_PCT=0.10):
+            bot.check_config()
+
     def test_asking_for_live_trading_in_env_refuses_to_start(self):
         for value in ("false", "0", "live", ""):   # the code is paper-only: the setting must not pretend otherwise
             with mock.patch.dict("os.environ", {"ALPACA_PAPER": value}), self.assertRaisesRegex(SystemExit, "paper"):

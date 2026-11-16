@@ -217,7 +217,7 @@ class Housekeeping(BotTestCase):
 
     def test_stale_timeout_skips_orb_and_eod_cancels_orb_shorts(self):
         old = AT_935 - timedelta(hours=2)
-        entry = NS(id="e", symbol="UP", side=OrderSide.BUY, submitted_at=old, created_at=None,
+        entry = NS(id="e", symbol="UP", side=OrderSide.BUY, submitted_at=old, created_at=None, stop_price="50.10",
                    client_order_id="orb-e-20261106-UP", asset_class=AssetClass.US_EQUITY)
         short = NS(id="s", symbol="DOWN", side=OrderSide.SELL, submitted_at=old, created_at=None,
                    client_order_id="orb-e-20261106-DOWN", asset_class=AssetClass.US_EQUITY)
