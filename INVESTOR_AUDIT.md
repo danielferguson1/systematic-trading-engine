@@ -35,7 +35,6 @@ Would I put real capital in today? **No, and not because of a defect on the list
    the duplicate-order refusal and a full liquidation have run only against mocks. A read-only pass against the
    paper API worked; placing orders needs an open market.
 3. **Nobody is told if the bot dies** until the owner sets `HEARTBEAT_URL`.
-4. **CI has never run.** The branch is not pushed; the workflow's steps have only been run by hand on this machine.
 
 So: run it on paper now, and take it to real money only through "Conditions for real money" at the end of this
 file. That is the rung "ready for paper / staged live capital"; it is not a recommendation to fund it.
@@ -471,7 +470,8 @@ The code trades the paper account only, on purpose. These are the gates I would 
 **Stage 0, now: paper burn-in.** Before the first session:
 1. Create a dead-man check and put its URL in `.env` as `HEARTBEAT_URL` (README, "Heartbeat"). Without it a dead
    bot is silent, and every protection except the 3% hard stop on QQQ needs the bot alive.
-2. Push the branch so CI runs once; it has never run.
+2. ~~Push the branch so CI runs once.~~ Done 2026-11-16: the first run on GitHub passed (tests, ruff, mypy, mutation
+   check; Windows runner, 6 minutes), run 43866784320 on commit f8a4bd7.
 
 Watch for these in `bot.log` during the first sessions, because no test and no dry run can show them:
 - after the first day-trading entry: `hard stop at $... for N` and a matching stop order in the Alpaca dashboard;
@@ -509,7 +509,7 @@ the "together" figure needs 2x intraday margin.
 
 None for code. After iteration 11 the exit criteria are met and the loop stops: no critical or high item is open,
 each is held by a test that the mutation check proves, and what still stands between this bot and real money
-(track record, the real API, the heartbeat, CI) cannot be closed by editing files.
+(track record, the real API, the heartbeat) cannot be closed by editing files.
 
 The next prompt is for the first session with the market open. It places orders on the paper account, so it
 needs the owner's go-ahead first:
