@@ -267,6 +267,63 @@ class Cycle(BotTestCase):
         self.cycle(AT_1000 + timedelta(minutes=12), held=100)  # between checks: nothing
         self.assertEqual(self.client.submit_order.call_count, 1)
 
+    def measured(self, slips):
+        """trades.db says the day-trading orders filled this many bps worse than the price decided at, oldest first."""
+        ids = [f"x{i}" for i in range(len(slips))]
+        bot.db.priced_orders.return_value = [(i, "buy", 500.0, "entry: momentum long") for i in ids]
+        bot.db.fills.return_value = [("QQQ", "buy", 10, 500.0 * (1 + bps / 1e4), i)
+                                     for i, bps in zip(ids, slips, strict=True)]
+
+    def decide(self, **held):
+        """The 10:00 decision again, from a clean slate: 101 is above the band and VWAP, so it would go long."""
+        self.state["done"].clear()
+        self.client.reset_mock()
+        self.cycle(**held)
+
+    def test_stands_down_when_measured_slippage_clearly_leaves_no_edge(self):
+        for slips in ([3.0] * 39,            # too few orders to say
+                      [2.6] * 40,            # enough, and under the 2.7 limit
+                      [-7.0, 13.0] * 20):    # +3.0 on average, but +/- 1.6: could as well be luck
+            self.measured(slips)
+            self.decide()
+            self.assertEqual(self.client.submit_order.call_count, 1)
+        bot.db.put.assert_not_called()
+        self.measured([0.0] * 100 + [3.0] * 100)           # only the latest 100 count
+        self.decide()                                      # the same signal, flat: nothing is opened
+        self.client.submit_order.assert_not_called()
+        self.assertIn("Day trading stands down: its last 100 orders filled +3.0 bps a side worse", self.notes[-1])
+        self.assertIn(30, self.state["done"])
+        self.today = minute_bars(np.linspace(100.0, 102.0, 60), symbol="QQQ")
+        notes = len(self.notes)
+        self.cycle(AT_1000 + timedelta(minutes=30), held=100)   # 10:30, still long from before: out by the usual exit
+        self.client.close_position.assert_called_once_with("QQQ")
+        self.client.submit_order.assert_not_called()
+        self.assertEqual(len(self.notes), notes + 1)       # the exit is reported; the stand-down only once a session
+        self.assertIn("standing down", self.notes[-1])
+
+    def test_a_stand_down_lasts_until_the_owner_moves_the_date(self):
+        self.measured([3.0] * 40)
+        self.decide()
+        self.client.submit_order.assert_not_called()
+        (name, tripped), = (c.args for c in bot.db.put.call_args_list)
+        self.assertEqual((name, tripped.split("|")[0]), ("stood_down", ""))   # kept in trades.db, under this date
+        bot.db.get.return_value = tripped
+        self.measured([0.0] * 40)                          # its own exit and a few lucky fills pull the average down
+        self.decide()                                      # ... a restart, too: still standing down
+        self.client.submit_order.assert_not_called()
+        with mock.patch.object(config, "SLIPPAGE_SINCE", "2026-12-01"):
+            self.decide()                                  # the owner starts a fresh measurement: trading again
+            bot.db.priced_orders.assert_called_with("2026-12-01")   # on orders from that day only
+            bot.db.fills.assert_called_with("2026-12-01")
+        self.assertEqual(self.client.submit_order.call_count, 1)
+
+    def test_standing_down_can_be_switched_off(self):
+        self.measured([3.0] * 40)
+        bot.db.get.return_value = "|tripped earlier"
+        with mock.patch.object(config, "SLIPPAGE_STOP_BPS", 0):
+            self.decide()
+        self.assertEqual(self.client.submit_order.call_count, 1)
+
     def test_daily_kill_switch_stops_the_decisions(self):
         bot.state["kill"] = "day"
         self.cycle()   # would go long
@@ -410,11 +467,17 @@ class Wiring(BotTestCase):
         for name, bad in (("KILL_DAILY_LOSS_PCT", 3), ("KILL_DAILY_LOSS_PCT", 0), ("KILL_DRAWDOWN_PCT", 20),
                           ("KILL_DRAWDOWN_PCT", nan), ("MAX_GROSS_EXPOSURE", 0), ("MAX_GROSS_EXPOSURE", 21),
                           ("MOMENTUM_SIZE", -1), ("MOMENTUM_SIZE", 10), ("MOMENTUM_STOP_PCT", 3),
-                          ("MOMENTUM_STOP_PCT", -0.03), ("MOMENTUM_STOP_PCT", nan)):   # "3" meant as 3%, and the like
-            with mock.patch.object(config, name, bad), self.assertRaisesRegex(SystemExit, f"config.{name} is"):
+                          ("MOMENTUM_STOP_PCT", -0.03), ("MOMENTUM_STOP_PCT", nan),    # "3" meant as 3%, and the like
+                          ("SLIPPAGE_STOP_BPS", -1), ("SLIPPAGE_STOP_BPS", nan), ("SLIPPAGE_STOP_ORDERS", 0),
+                          ("SLIPPAGE_STOP_ORDERS", 40.0),      # used as a slice: a float would raise at every decision
+                          ("SLIPPAGE_STOP_ORDERS", 101),       # more than the window holds: it could never trip
+                          ("SLIPPAGE_SINCE", "12/01/2026"),    # compared as text with ISO timestamps
+                          ("MOMENTUM_SIZE", 1.5)):             # + swing 1.0 is over the 2.1 cap: no entry would pass
+            with mock.patch.object(config, name, bad), self.assertRaisesRegex(SystemExit, f"config.{name}"):
                 bot.check_config()
         # the audit's stage-1 settings, and the hard stop switched off on purpose, are fine
-        with mock.patch.multiple(config, MOMENTUM_STOP_PCT=0, MOMENTUM_SIZE=0.5, KILL_DRAWDOWN_PCT=0.10):
+        with mock.patch.multiple(config, MOMENTUM_STOP_PCT=0, MOMENTUM_SIZE=0.5, KILL_DRAWDOWN_PCT=0.10,
+                                 SLIPPAGE_STOP_BPS=1.5, SLIPPAGE_SINCE="2026-12-01"):
             bot.check_config()
 
     def test_asking_for_live_trading_in_env_refuses_to_start(self):

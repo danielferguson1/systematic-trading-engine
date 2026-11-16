@@ -20,6 +20,7 @@ HISTORY = "if len(recent) < need or recent.isna().any() or recent.index[-1].date
 PRICE = "elif trade is None or float(trade.price) <= 0 or now - trade.timestamp > timedelta(minutes=15):"
 GUARDING = 'guarding = is_mom(o) and getattr(o, "stop_price", None) and key(o.symbol) in held'
 SWEEP = '(getattr(o, "stop_price", None) and not is_orb(o))'
+LATCH = "if why and tripped_since == since:"
 
 # (what goes wrong without the guard, file, the guard as written, the same line with the guard off)
 MUTANTS = [
@@ -136,6 +137,26 @@ MUTANTS = [
     ("fills: reconciliation adds nothing", B, "if missing > 1e-9:", "if False:"),
     ("slippage: sign flipped", X, '(1 if side == "buy" else -1) * (value', '(-1 if side == "buy" else 1) * (value'),
     ("slippage: warning off", B, "over = sum(slips) / len(slips) > config.MAX_SLIPPAGE_BPS", "over = False"),
+    ("cost: day trading never stands down", B, "    if costly:   # stand down", "    if False:   # stand down"),
+    ("cost: stands down on too few orders", B, "if n < config.SLIPPAGE_STOP_ORDERS:", "if n < 2:"),
+    ("cost: stands down on noise", B, "if mean - 2 * err <= limit:", "if mean <= limit:"),
+    ("cost: old orders outside the window count", B, "day_trading_slippage(since)[-config.SLIPPAGE_STOP_WINDOW:]",
+     "day_trading_slippage(since)"),
+    ("cost: the off switch is ignored", B, "    if not limit:\n        return None\n    tripped_since",
+     "    tripped_since"),
+    ("cost: the restart date is ignored", B, "day_trading_slippage(since)[-config.SLIPPAGE_STOP_WINDOW:]",
+     "day_trading_slippage()[-config.SLIPPAGE_STOP_WINDOW:]"),
+    ("cost: its own exit switches it back on", B, LATCH, "if False:"),
+    ("cost: a new date does not lift it", B, LATCH, "if why:"),
+    ("cost: the stand-down is not kept", B, '    db.put("stood_down", f"{since}|{why}")\n', ""),
+    ("config: a stand-down count that breaks every decision accepted", B,
+     "all(isinstance(c, int) for c in counts)", "True"),
+    ("config: a stand-down setting out of bounds accepted", B, "and 2 <= counts[0] <= counts[1]):", "and True):"),
+    ("config: a restart date that is not a date accepted", B,
+     'date.fromisoformat(config.SLIPPAGE_SINCE or "2000-01-01")', "pass"),
+    ("config: planned exposure over the cap accepted", B,
+     'if config.STRATEGY == "momentum" and config.MOMENTUM_SIZE + swing_weight > config.MAX_GROSS_EXPOSURE:',
+     "if False:"),
 ]
 
 

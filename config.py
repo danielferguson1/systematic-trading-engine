@@ -121,6 +121,14 @@ MOMENTUM_STOP_PCT = 0.03        # hard stop order at Alpaca, this far from the e
 MAX_SLIPPAGE_BPS = 1.5          # the daily summary warns when the last 20 day-trading orders filled this much worse
                                 # than the price they were decided at, on average. The backtest assumes ~0.1 bps
                                 # a side; at 1.5 its +10%/yr is about +5%, at ~2.7 nothing is left
+SLIPPAGE_STOP_BPS = 2.7         # day trading stands down (goes flat, opens nothing) once its orders clearly fill
+                                # this much worse than decided: the cost at which the backtest has nothing left.
+                                # "Clearly": the average is above it by more than two standard errors, because
+                                # one order's figure is mostly noise. 0 = never. Swing is not affected
+SLIPPAGE_STOP_ORDERS = 40       # ...judged on no fewer filled day-trading orders than this...
+SLIPPAGE_STOP_WINDOW = 100      # ...and on no more than the latest this many
+SLIPPAGE_SINCE = ""             # only orders from this date on (e.g. "2026-12-01") count. A stand-down lasts until
+                                # this is moved: set it to today once the cause is found, and restart
 ORB_TOP = 20                 # stocks in play per day, by relative opening volume
 ORB_SIDES = ("long", "short")   # long if the 9:30 bar closed up (buy stop above its high), short if down
 ORB_STOP_ATR = 0.10             # protective stop distance in 14-day daily ATRs (the paper's)

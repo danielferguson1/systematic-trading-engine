@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import re
+import statistics
 import sys
 import threading
 import time
@@ -934,6 +935,36 @@ def ensure_momentum_stop(sym: str) -> str:
     return f"placed stop {stop:.2f}"
 
 
+def day_trading_slippage(since: str = "") -> list[float]:
+    """bps per filled day-trading order since `since`, oldest first: how much worse it filled than decided."""
+    return [bps for note, bps in metrics.slippage(db.priced_orders(since), db.fills(since)) if "momentum" in note]
+
+
+def day_trading_too_costly() -> str | None:
+    """Why day trading has to stand down, or None. It stands down once its measured cost is clearly above
+    SLIPPAGE_STOP_BPS, where the backtest has nothing left: over its last SLIPPAGE_STOP_WINDOW filled orders (at
+    least SLIPPAGE_STOP_ORDERS of them), the average slippage is above the limit by more than two standard errors.
+    One order's figure is mostly noise (the price moves between the decision and the fill), so the plain average of
+    a few dozen would trip by luck. Once tripped it stays tripped, in trades.db, until SLIPPAGE_SINCE is moved: the
+    exit it causes is itself an order, and must not be what switches trading back on."""
+    limit, since = config.SLIPPAGE_STOP_BPS, config.SLIPPAGE_SINCE
+    if not limit:
+        return None
+    tripped_since, _, why = (db.get("stood_down") or "").partition("|")
+    if why and tripped_since == since:
+        return why
+    slips = day_trading_slippage(since)[-config.SLIPPAGE_STOP_WINDOW:]
+    n = len(slips)
+    if n < config.SLIPPAGE_STOP_ORDERS:
+        return None
+    mean, err = statistics.fmean(slips), statistics.stdev(slips) / math.sqrt(n)
+    if mean - 2 * err <= limit:
+        return None
+    why = f"its last {n} orders filled {mean:+.1f} bps a side worse than decided (+/- {err:.1f}; limit {limit:g})"
+    db.put("stood_down", f"{since}|{why}")
+    return why
+
+
 def momentum_cycle(ctx):
     """Decides within 5 minutes of each check time, from today's 1-minute bars on the free real-time feed (IEX: the
     same decision as the consolidated tape at 99% of checks in a 2-year test): the opening trade, VWAP and the latest
@@ -979,11 +1010,20 @@ def momentum_cycle(ctx):
         st["shares"] = momentum.shares(ctx["last_equity"], o)
     upper, lower = momentum.bands(o, st["prev"], sig)
     want = momentum.target(price, vwap, upper, lower)
+    costly = day_trading_too_costly()
+    if costly:   # stand down: flat is the target, so a position still open leaves by the normal exit below
+        want = 0
+        if not st.get("stood_down"):   # once a session
+            st["stood_down"] = True
+            notify(f"[MOMENTUM] Day trading stands down: {costly}. At that cost the backtest has no edge left. "
+                   f"Swing is not affected. Find the cause (report.py), then set SLIPPAGE_SINCE in config.py to "
+                   f"today's date and restart to measure afresh.")
     goal = want * st["shares"]
     db.log("decisions", symbol=key(sym), action=f"TARGET {goal:+d}", price=price,
            detail=f"momentum {now:%H:%M} upper={upper:.2f} lower={lower:.2f} vwap={vwap:.2f} sigma={sig:.4%} "
                   f"open={o:.2f} prev={st['prev']:.2f} held={held:g}")
-    where = (f"above the upper band ${upper:,.2f} and VWAP ${vwap:,.2f}" if want > 0 else
+    where = (f"standing down, {costly}" if costly else
+             f"above the upper band ${upper:,.2f} and VWAP ${vwap:,.2f}" if want > 0 else
              f"below the lower band ${lower:,.2f} and VWAP ${vwap:,.2f}" if want < 0 else
              f"inside the noise area (${lower:,.2f}-${upper:,.2f}) or on the wrong side of VWAP ${vwap:,.2f}")
     if goal == held:
@@ -1508,7 +1548,7 @@ def maybe_send_daily_summary(now):
     if llm_in_use():
         lines.append(f"Qwen vetoes: {vetoes}" + (" | News check is DOWN" if state["news_down"] else ""))
     # the number the day-trading edge depends on: how much worse the last 20 orders filled than they were decided
-    slips = [bps for note, bps in metrics.slippage(db.priced_orders(), db.fills()) if "momentum" in note][-20:]
+    slips = day_trading_slippage()[-20:]
     if slips:
         over = sum(slips) / len(slips) > config.MAX_SLIPPAGE_BPS
         lines.append(metrics.slippage_line("Day-trading slippage", slips) + (
@@ -1556,6 +1596,21 @@ def check_config():
     if not 0 <= config.MOMENTUM_STOP_PCT <= 0.2:   # beyond that the stop price is one Alpaca refuses: no stop at all
         raise SystemExit(f"config.MOMENTUM_STOP_PCT is {config.MOMENTUM_STOP_PCT!r}: it must be 0 (no hard stop) or "
                          f"a fraction up to 0.2 (3% is written 0.03)")
+    counts = (config.SLIPPAGE_STOP_ORDERS, config.SLIPPAGE_STOP_WINDOW)   # used as a slice: 40.0 would raise at
+    if not (config.SLIPPAGE_STOP_BPS >= 0 and all(isinstance(c, int) for c in counts)   # every decision
+            and 2 <= counts[0] <= counts[1]):
+        raise SystemExit("config.SLIPPAGE_STOP_BPS must be 0 (never stand down) or more, and "
+                         "config.SLIPPAGE_STOP_ORDERS a whole number from 2 up to config.SLIPPAGE_STOP_WINDOW")
+    try:
+        date.fromisoformat(config.SLIPPAGE_SINCE or "2000-01-01")
+    except ValueError:   # it is compared with ISO timestamps as text: "12/01/2026" would count the wrong orders
+        raise SystemExit(f'config.SLIPPAGE_SINCE is {config.SLIPPAGE_SINCE!r}: write a date as "2026-12-01", or ""'
+                         ) from None
+    swing_weight = config.SWING_TREND_WEIGHT + config.SWING_DIP_WEIGHT if config.SWING else 0
+    if config.STRATEGY == "momentum" and config.MOMENTUM_SIZE + swing_weight > config.MAX_GROSS_EXPOSURE:
+        raise SystemExit(f"config.MOMENTUM_SIZE ({config.MOMENTUM_SIZE:g}) plus the swing weights ({swing_weight:g}) "
+                         f"is over config.MAX_GROSS_EXPOSURE ({config.MAX_GROSS_EXPOSURE:g}): every day-trading "
+                         f"entry would be refused")
     if config.STRATEGY == "momentum" and config.MOMENTUM_SYMBOL in swing_symbols():
         raise SystemExit(f"{config.MOMENTUM_SYMBOL} is both MOMENTUM_SYMBOL and a swing symbol: an account holds one "
                          f"position per symbol, so take it out of SWING_DIP_SYMBOLS / SWING_TREND_SYMBOL")
@@ -1572,6 +1627,7 @@ def single_instance():
     shortcut: per folder, not per Alpaca account. A second copy of the folder with the same keys is not seen."""
     lock = open(config.LOCK_PATH, "a")   # stays open for the life of the process
     try:
+        lock.seek(0)   # every copy locks the same byte, whatever the file holds
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
         lock.close()

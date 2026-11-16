@@ -34,6 +34,8 @@ class BotTestCase(unittest.TestCase):
         self.client.get_account.return_value = NS(equity="100000", last_equity="100000")
         self.client.get_all_positions.return_value = []
         bot.db.priced_orders.return_value = []
+        bot.db.fills.return_value = []
+        bot.db.get.return_value = None
         bot.db.last_activity.return_value = None
         bot.db.entry_risk.return_value = None
         bot.db.risk_today.return_value = (0.0, 0)

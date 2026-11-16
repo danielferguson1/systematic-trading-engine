@@ -90,6 +90,11 @@ HEARTBEAT_URL=...
    about 0.1 bps a side; its +10%/yr becomes +7.5% at 1 bps, +3% at 2 bps and nothing at about 2.7 bps. The daily
    summary shows the average of the last 20 day-trading orders and warns above `MAX_SLIPPAGE_BPS` (1.5). Close-outs
    are measured against the last price before they were sent, stop-outs against the stop price.
+   **Day trading stands down by itself** once its orders clearly fill more than `SLIPPAGE_STOP_BPS` (2.7) worse
+   than decided: over the latest 40 to 100 orders, the average is above 2.7 by more than two standard errors (one
+   order's figure is mostly noise). It then closes its position at the next check, opens nothing, and tells you
+   once a day. Swing carries on. It does not start again by itself: once you have found the cause, set
+   `SLIPPAGE_SINCE` in `config.py` to today's date and restart, and only orders from then on count.
 
 ## Kill switches (the whole account, every strategy)
 
@@ -107,7 +112,7 @@ To trade again after a halt, delete `HALT`. The drawdown is then measured from t
 A withdrawal lowers equity like a loss does, and a drawdown halt sells everything. To withdraw without that: stop
 the bot, withdraw, run `python -c "import db; db.put('peak_equity', 0)"` (the high-water mark starts again from the
 new equity), start the bot. A withdrawal of 3% or more can still fire the daily loss switch on the day Alpaca books
-it: no day trading that day, nothing is sold.
+it: a day-trading position open at that moment is closed and none is opened that day; swing positions stay.
 
 The bot refuses to start if a kill-switch, exposure, size or hard-stop setting is outside sane bounds (a daily kill
 written `3` instead of `0.03` would never fire), and while another copy is already running from this folder

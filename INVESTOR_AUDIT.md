@@ -12,15 +12,20 @@ Verification gate for every iteration (`pip install -r requirements-dev.txt` ins
 - from iteration 9: `python mutation_check.py`, which switches every money guard off in turn and fails unless a
   test notices each one
 
-## Current investment verdict: CONDITIONAL (re-audit in progress, 2026-11-16)
+## Current investment verdict: INVESTABLE, first rung only (paper now; real money through the staged gates)
 
-The verdict after iteration 8 was "INVESTABLE, first rung only". A second pass on 2026-11-16 did not take that on
-trust and found it one step too generous: three high items were open (12, 13 and 15 in the table). 12 is closed;
-the verdict goes back up only when 13 and 15 are closed and tested.
+After 11 iterations, 2026-11-16. The same verdict was given after iteration 8 and was one step too generous then:
+a second pass that took nothing on trust found three more high items (12, 13 and 15 in the table), and for those
+three iterations the verdict was CONDITIONAL. They are closed now.
 
-The state after 8 iterations, 2026-11-15, for the record: every critical and high shortcoming then known was closed
-in code and covered by passing tests (205, from 129), each change went through an independent review, and lint and
-type checks were clean.
+What the verdict rests on:
+- Every critical and high shortcoming in the table is closed in code, and each has a test that fails without it.
+  That last part is no longer a claim: `mutation_check.py` switches 92 money guards off one at a time, and every
+  one is caught (216 tests, from 129). Lint and type checks are clean and reproducible from `requirements-dev.txt`.
+- One place sends orders (`submit_order`, inside `send_order`); every order that adds risk passes the kill
+  switches and the exposure cap first. No exception can end the trading loop. No key-shaped string in any git
+  revision; `.env` was never committed.
+- Each change was reviewed by a separate reviewer that did not write it; no critical or high finding is open.
 
 Would I put real capital in today? **No, and not because of a defect on the list.** What stops me:
 
@@ -30,6 +35,7 @@ Would I put real capital in today? **No, and not because of a defect on the list
    the duplicate-order refusal and a full liquidation have run only against mocks. A read-only pass against the
    paper API worked; placing orders needs an open market.
 3. **Nobody is told if the bot dies** until the owner sets `HEARTBEAT_URL`.
+4. **CI has never run.** The branch is not pushed; the workflow's steps have only been run by hand on this machine.
 
 So: run it on paper now, and take it to real money only through "Conditions for real money" at the end of this
 file. That is the rung "ready for paper / staged live capital"; it is not a recommendation to fund it.
@@ -69,7 +75,7 @@ hide a failure. MEDIUM / LOW = should be fixed before scaling.
 | 12 | HIGH | Verification | Found in the re-audit of 2026-11-16. "Verified by passing tests" was itself unverified: with 7 of 74 money guards switched off, every test still passed (among them the exposure cap on swing buys and the refusal to flip after a partly filled close). The lint and type tools were not installed on the machine and not pinned anywhere, so the gate could not be re-run. | **fixed, iteration 9** |
 | 13 | HIGH | Risk | Risk settings are never validated. A slip such as `KILL_DAILY_LOSS_PCT = 3` (meant as 3%) switches the daily kill off without a word; `MOMENTUM_STOP_PCT = 3` asks Alpaca for a stop at a negative price, so the position has none. | **fixed, iteration 10** |
 | 14 | MEDIUM | Execution | Nothing stops two copies of the bot on one account (a Task Scheduler restart plus a start by hand). Each would cancel the other's stops and close the other's positions. | **fixed, iteration 10** (per folder) |
-| 15 | HIGH | Costs | The stop condition this audit sets for day trading (measured slippage above what the backtest can bear) is only a line in a daily message. Unattended, the bot keeps day trading at a measured loss. | open |
+| 15 | HIGH | Costs | The stop condition this audit sets for day trading (measured slippage above what the backtest can bear) is only a line in a daily message. Unattended, the bot keeps day trading at a measured loss. | **fixed, iteration 11** |
 | 16 | LOW | Execution | A stop put back for a day-trading short after a failed close is cancelled as a "stale entry" 10 minutes later and placed again in the same pass. | **fixed, iteration 10** |
 | 17 | MEDIUM | Risk | Real money only: the drawdown switch reads a withdrawal as a loss. Withdrawing 20% of the account would liquidate everything. | **closed by a procedure, iteration 10** (README, "Kill switches"); not code |
 
@@ -418,6 +424,46 @@ Verified: 213 tests pass (3 new, 2 sharpened), `ruff check .` and `mypy` clean, 
 
 Re-score: **CONDITIONAL**. One high item is open: 15.
 
+### Iteration 11 (2026-11-16): day trading stands down on its own measured cost. Shortcoming 15 fixed.
+
+What changed (`bot.py`, `config.py`, `README.md`):
+- `day_trading_too_costly()`: true once the filled day-trading orders are clearly more than `SLIPPAGE_STOP_BPS`
+  (2.7) worse than the prices they were decided at. 2.7 bps a side is where the replay of iteration 2 has no
+  return left. "Clearly": over the latest `SLIPPAGE_STOP_WINDOW` (100) orders, and no fewer than
+  `SLIPPAGE_STOP_ORDERS` (40), the average is above the limit by more than two standard errors.
+- `momentum_cycle()` asks it at every decision. While it is true the target is flat: a position still open is
+  closed by the normal exit (stop cancelled first, close, fill awaited), nothing new is opened, and one alert a
+  session says why. The hard stop is kept right as before. Swing is not touched.
+- Once tripped it stays tripped (kept in `trades.db`, so across restarts) until the owner moves `SLIPPAGE_SINCE`
+  to a new date, which starts a fresh measurement. `SLIPPAGE_STOP_BPS = 0` switches the rule off.
+- The daily summary's warning at 1.5 bps over 20 orders stays: it is the early signal, this is the stop.
+
+Independent review (ECC `code-reviewer`, iterations 9 to 11 together): no critical or high finding. It traced the
+stand-down through long, short, flat, mid-flip and a failed exit and found no state without a hard stop, ran the
+lock against a second handle, and checked four mutation entries against the tests meant to catch them. Its four
+medium and three low findings, all fixed and tested in this iteration:
+- The first version judged the plain average of the last 40 orders and lifted by itself. The exit it caused was an
+  order too, so near the limit it could switch itself back on and flap. Hence "stays tripped" above.
+- The same average would trip by luck: an order's figure is mostly the price moving between decision and fill.
+  Hence the two standard errors. What this costs: a true cost only a little above the limit is slow to show. If
+  one order's noise is around 7 bps (not measured yet), a true cost of 4 bps trips a full window of 100 orders
+  about half the time, and 10 bps trips it at 40 orders almost surely.
+- `SLIPPAGE_STOP_ORDERS = 40.0` passed the start-up check and would then have failed every decision, exits
+  included. Counts must be whole numbers now; `SLIPPAGE_SINCE` must be a date.
+- A day-trading size that, with the swing weights, is over `MAX_GROSS_EXPOSURE` passed the start-up check and
+  would have had every entry refused. Refused at start-up now.
+- README said a withdrawal that fires the daily switch sells nothing; an open day-trading position is closed.
+- The lock is taken at byte 0 whatever the lock file holds.
+
+Not taken up: the reviewer's suggestion that the mutation check print which test caught each mutant (it spot-read
+the pairs instead; all were caught for the intended reason).
+
+What the stand-down is and is not: an enforced version of the stop condition this audit already set, measured on
+the bot's own fills. It is not evidence that slippage is low; the paper log still holds two measured orders. One
+large outlier (a stop-out through an overnight gap) can trip it, which is a reason for a human to look.
+
+Verified: 216 tests pass, `ruff check .` and `mypy` clean, `python mutation_check.py`: 92 of 92 caught.
+
 ## Conditions for real money
 
 The code trades the paper account only, on purpose. These are the gates I would hold it to before changing that.
@@ -444,9 +490,12 @@ Watch for these in `bot.log` during the first sessions, because no test and no d
 - CI green; the switch to the live endpoint made as a reviewed code change, with keys that can trade but not
   withdraw; Alpaca's day-trading rules for the real account's size confirmed (README, "Notes").
 
-**Stage 1: at most 10% of the intended capital, `MOMENTUM_SIZE = 0.5`, `KILL_DRAWDOWN_PCT = 0.10`, 60 sessions.**
+**Stage 1: at most 10% of the intended capital, `MOMENTUM_SIZE = 0.5`, `KILL_DRAWDOWN_PCT = 0.10`,
+`SLIPPAGE_STOP_BPS = 1.5`, `SLIPPAGE_SINCE` = the stage's first day, 60 sessions.**
 Stop conditions, any one: real slippage above 1.5 bps a side over 40 orders (stop day trading, keep swing);
-drawdown switch fires; a duplicate order or an unprotected position.
+drawdown switch fires; a duplicate order or an unprotected position. With the settings above the bot stops day
+trading by itself once the excess over 1.5 is beyond noise; the plain 40-order average in `report.py` is the
+earlier call, and a person's to make.
 
 **Stage 2: 50%, then full size**, each after 60 clean sessions with slippage at or below 1.0 bps.
 
@@ -458,15 +507,17 @@ the "together" figure needs 2x intraday margin.
 
 ## Next Self-Generated Prompt
 
-For iteration 11 (shortcoming 15):
+None for code. After iteration 11 the exit criteria are met and the loop stops: no critical or high item is open,
+each is held by a test that the mutation check proves, and what still stands between this bot and real money
+(track record, the real API, the heartbeat, CI) cannot be closed by editing files.
 
-> Make day trading stop itself when its measured cost says the edge is gone; today that is only a warning line.
-> 1. `config.py`: `SLIPPAGE_STOP_BPS = 2.7` (the cost at which the backtest has nothing left), `SLIPPAGE_STOP_ORDERS
->    = 40`, `SLIPPAGE_SINCE = ""` (only orders from this date count; the owner sets it to start a fresh measurement).
-> 2. `bot.py`, at every day-trading decision: if at least 40 day-trading orders have filled since `SLIPPAGE_SINCE`
->    and the last 40 averaged more than 2.7 bps worse than the price they were decided at, the target is flat. A
->    position still open is closed by the normal exit; no new one is opened; one alert a day says why and how to
->    resume. Swing is not touched. Fewer than 40 orders, or `SLIPPAGE_STOP_BPS = 0`: no effect.
-> 3. Tests: below the count, at the limit, above it while holding (exit) and while flat (no order), the restart
->    date. Add the guard to `mutation_check.py`; the gate must pass with every guard caught.
+The next prompt is for the first session with the market open. It places orders on the paper account, so it
+needs the owner's go-ahead first:
+
+> With the market open and the bot stopped, run each order path once against the Alpaca paper API with 1 share of
+> QQQ: an entry through `submit_entry`; the hard stop placed, then replaced after the quantity changes; the same
+> `client_order_id` sent twice (record the exact status code and text of the refusal); `flatten`; and a `HALT`
+> with one position open (a halt sells everything, the swing position included; the swing rules buy it back at
+> the next 15:45 decision). Compare each result with what the mocks in the tests assume, and fix every
+> difference. Then start the paper burn-in of stage 0.
 
