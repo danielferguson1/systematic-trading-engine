@@ -3,3 +3,4 @@
 -r requirements.txt
 ruff==0.17.5
 mypy==2.4.1
+pytest==9.2.0   # optional runner: `python -m pytest` runs the same unittest tests

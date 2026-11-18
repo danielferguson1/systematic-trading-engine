@@ -179,6 +179,8 @@ def main(only: list[str]) -> int:
         for f in REPO.glob("*.py"):
             shutil.copy(f, work)
         shutil.copytree(REPO / "fixtures", work / "fixtures")
+        for name in (".env.example", ".gitignore"):   # test_dashboard checks these against the code
+            shutil.copy(REPO / name, work)
         if not tests_pass(work):
             print("the tests fail before any guard is touched: fix that first")
             return 1

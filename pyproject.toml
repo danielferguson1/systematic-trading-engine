@@ -11,7 +11,7 @@ select = ["F", "E9", "B", "S110", "S113"]
 
 [tool.mypy]
 files = ["bot.py", "db.py", "config.py", "swing.py", "momentum.py", "strategy.py", "metrics.py", "orb.py",
-         "backtest.py", "report.py", "orb_report.py"]
+         "backtest.py", "report.py", "orb_report.py", "dashboard.py"]
 ignore_missing_imports = true
 # alpaca-py types every call as "Model | dict" (its raw-data mode), so each attribute of a returned order or
 # position is reported as possibly missing. That says nothing about this code.

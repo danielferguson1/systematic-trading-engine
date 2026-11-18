@@ -487,6 +487,13 @@ class Wiring(BotTestCase):
         for value in ("true", "True", "1"):
             with mock.patch.dict("os.environ", {"ALPACA_PAPER": value}):
                 bot.check_config()
+        for url in ("https://api.alpaca.markets", "https://example.com"):   # what the dashboard's Live mode writes
+            with mock.patch.dict("os.environ", {"ALPACA_PAPER": "true", "ALPACA_BASE_URL": url}), \
+                    self.assertRaisesRegex(SystemExit, "only trades the paper account"):
+                bot.check_config()
+        for url in ("https://paper-api.alpaca.markets", "https://paper-api.alpaca.markets/", ""):
+            with mock.patch.dict("os.environ", {"ALPACA_PAPER": "true", "ALPACA_BASE_URL": url}):
+                bot.check_config()
 
     def market_open(self):
         self.client.get_account.return_value = NS(equity="10000", last_equity="10000")

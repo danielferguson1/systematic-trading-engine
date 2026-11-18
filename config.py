@@ -1,4 +1,5 @@
 """All tunable settings in one place. Shared by bot.py, backtest.py and report.py."""
+import math
 import os
 from pathlib import Path
 
@@ -6,6 +7,15 @@ from alpaca.data.enums import DataFeed
 from dotenv import load_dotenv
 
 load_dotenv()   # here, not only in bot.py: config is imported before bot.py reads .env
+
+
+def env_float(name: str, default: float) -> float:
+    """A setting .env may override (blank or absent = the default here). Unreadable = NaN, which check_config() in
+    bot.py refuses: a typo must stop the bot, not quietly switch a protection off."""
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return math.nan
 
 # Swing (on by default): index ETFs held for days to months, decided once a day near the close (swing.py).
 # Backtest 2016-10 .. 2026-11 on daily bars, 2 bps/side, idle cash earning nothing: +9.0%/yr, worst drawdown -15%,
@@ -55,11 +65,15 @@ CRYPTO_COST_BPS = 25        # Alpaca crypto taker fee per side (tier 1), before 
 MAX_COST_R = 0.25           # SMA/RSI and crypto: skip if the round trip costs more than 25% of the risk to the stop
 
 # Kill switches: the whole account, every strategy (swing and momentum included). Checked before anything trades.
-KILL_DAILY_LOSS_PCT = 0.03  # equity 3% below yesterday's close: intraday stock positions are closed at once and
+# These three may be overridden in .env (same names); check_config() in bot.py refuses values out of range.
+KILL_DAILY_LOSS_PCT = env_float("KILL_DAILY_LOSS_PCT", 0.03)
+                            # equity 3% below yesterday's close: intraday stock positions are closed at once and
                             # nothing that adds risk is placed until the next New York day (swing exits still run)
-KILL_DRAWDOWN_PCT = 0.20    # equity 20% below its high-water mark (the worst backtested drawdown is -18.5%): the bot
+KILL_DRAWDOWN_PCT = env_float("KILL_DRAWDOWN_PCT", 0.20)
+                            # equity 20% below its high-water mark (the worst backtested drawdown is -18.5%): the bot
                             # writes HALT_FILE, cancels every order, closes every position and places nothing
-MAX_GROSS_EXPOSURE = 2.1    # no entry may take positions (long + short, at market value) above this x equity.
+MAX_GROSS_EXPOSURE = env_float("MAX_GROSS_EXPOSURE", 2.1)
+                            # no entry may take positions (long + short, at market value) above this x equity.
                             # Swing (up to 1x) + day trading (1x) is 2x by design and as backtested; 0.1 is room
                             # for the day's drift. Alpaca itself would lend up to 4x intraday
 HALT_FILE = Path(__file__).with_name("HALT")    # exists = halted. Create it by hand for an emergency stop; delete
@@ -81,7 +95,7 @@ CRYPTO_MIN_ORDER_USD = 10
 
 # Qwen news veto (code decides trades; the LLM can only block a BUY)
 USE_LLM_VETO = True
-OLLAMA_HOST = "http://localhost:11434"
+OLLAMA_HOST = os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
 OLLAMA_MODEL = os.getenv("QWEN_MODEL", "qwen3.5:4b")    # set QWEN_MODEL in .env to change it
 OLLAMA_KEEP_ALIVE = "15m"   # Ollama keeps the model in memory this long after each answer (scans are 5 minutes
                             # apart), so the next check does not wait for the model to load
@@ -154,3 +168,5 @@ ERROR_REALERT_MIN = 30          # a main-loop error that lasts is alerted again 
 DB_PATH = Path(__file__).with_name("trades.db")
 LOG_PATH = Path(__file__).with_name("bot.log")   # everything the console shows, time-stamped; rotates at 5 MB
 LOCK_PATH = Path(__file__).with_name("bot.lock")    # locked while the bot runs: a second copy refuses to start
+STOP_FILE = Path(__file__).with_name("STOP")        # exists = stop after this pass (the dashboard's Stop button;
+                                                    # a bot with no console window has no 'q' key)

@@ -79,6 +79,38 @@ TELEGRAM_CHAT_ID=...
 HEARTBEAT_URL=...
 ```
 
+Or let the dashboard write `.env` for you (next section). Risk overrides (`KILL_DAILY_LOSS_PCT`, `KILL_DRAWDOWN_PCT`,
+`MAX_GROSS_EXPOSURE`) are documented, commented out, at the end of `.env.example`; the defaults are in `config.py`.
+
+## Dashboard (no terminal window)
+
+1. Once: `pip install -r requirements.txt`, then double-click **`create_desktop_shortcut.bat`**. It puts a
+   **Qwen Trading Bot** shortcut on your Desktop (run it again if you move this folder).
+2. Double-click the shortcut. The dashboard starts in the background, with no console window, and opens
+   http://localhost:8501 in your browser. Double-clicking again only reopens the page: never a second server.
+   (Without the shortcut: double-click `launch_dashboard_silent.vbs`, or run `python -m streamlit run dashboard.py`.)
+3. First run: the **Local Setup & API Configuration** screen asks for your Alpaca keys (Paper Trading is the default),
+   the Ollama model and the optional Telegram / heartbeat settings. **Test Connection** checks Alpaca and Ollama
+   without saving; **Save Locally to .env** writes them into `.env` in this folder, keeping its other lines. The
+   same form is under **Settings / Keys** later; a key field left blank keeps the saved key.
+
+What it does and doesn't do:
+- **Start Bot** runs `bot.py` in the background with no window (off while it runs, without keys, or halted).
+  **Stop Bot** writes a `STOP` file: the bot finishes its current pass, exits and frees `bot.lock` (the `q` key does
+  the same in a console). **EMERGENCY HALT** (tick the box first) writes `HALT`: the running bot cancels every
+  order, closes every position and trades nothing until you delete `HALT`. If the bot is not running, a halt
+  closes nothing; the page says so.
+- Shows the account (equity, today's P&L, buying power, exposure against `MAX_GROSS_EXPOSURE`), the equity curve,
+  open positions with their stop orders, day-trading slippage against the 2.7 bps break-even, and `bot.log`.
+- It never imports `bot.py` and only sends GET requests to Alpaca: it cannot place, change or cancel an order.
+- Keys are written to `.env` only. They are never sent back to the browser and are blanked out of everything the page
+  shows. The server listens on this PC only, with Streamlit's usage statistics off (`.streamlit/config.toml`). A red
+  banner appears if git ever tracks `.env`.
+- **Live Trading** in the form writes the live URL, under a red warning, but `bot.py` stays paper-only and refuses to
+  start with it. Going live is a code change (see the go-live conditions in `INVESTOR_AUDIT.md`).
+- The dashboard server keeps running in the background after you close the browser tab. To stop it, end the
+  `python.exe` running streamlit in Task Manager, or sign out.
+
 ## Use, in this order
 
 1. `python -m unittest -v`

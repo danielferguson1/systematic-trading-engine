@@ -583,6 +583,15 @@ class SingleInstance(unittest.TestCase):
             bot.single_instance().close()
 
 
+class StopFile(unittest.TestCase):
+    def test_the_stop_file_stops_the_bot_like_the_q_key(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bot.config, "STOP_FILE", Path(tmp) / "STOP"), \
+                mock.patch.object(bot.msvcrt, "kbhit", return_value=False):
+            self.assertFalse(bot.key_pressed())
+            bot.config.STOP_FILE.write_text("stop asked from the dashboard")
+            self.assertTrue(bot.key_pressed())
+
+
 class Transport(unittest.TestCase):
     """The real clients (BotTestCase is not used: it swaps them for mocks)."""
 
@@ -661,6 +670,15 @@ class MainLoop(BotTestCase):
             bot.main()
         return [c.args[0] for c in nap.call_args_list], ping, starts
 
+    def test_a_stop_left_from_an_earlier_run_is_cleared_at_start_and_the_file_is_gone_at_exit(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bot.config, "STOP_FILE", Path(tmp) / "STOP"):
+            bot.config.STOP_FILE.write_text("stop asked yesterday")
+            seen = []
+            bot.db.init.side_effect = lambda: seen.append(bot.config.STOP_FILE.exists())   # right after the lock
+            self.run_main([None])
+            self.assertEqual(seen, [False])
+            self.assertFalse(bot.config.STOP_FILE.exists())
+
     def test_a_timeout_in_the_loop_is_alerted_once_and_retried_every_minute(self):
         timeout = bot.requests.exceptions.ReadTimeout("read timed out")
         naps, ping, _ = self.run_main([timeout, timeout, None])
@@ -710,6 +728,22 @@ class MainLoop(BotTestCase):
         once.assert_called_once()
         self.assertTrue(any("could not be restarted (OSError: no network)" in n for n in self.notes))
 
+
+    def test_stopping_before_the_close_out_alerts_the_day_trading_position_left_overnight(self):
+        swing_sym = sorted(bot.swing_symbols())[0]
+        self.client.get_all_positions.return_value = [
+            AAPL_POS, BTC_POS, NS(symbol=swing_sym, asset_class=AssetClass.US_EQUITY, qty="10")]
+        self.run_main([None])
+        self.assertEqual(self.notes[-1], "=== Bot stopped ===")
+        self.assertIn("still open: 5 AAPL.", self.notes[-2])                      # swing and BTC are meant to be held
+
+    def test_a_flat_stop_says_nothing_extra_and_a_failed_check_still_stops(self):
+        self.run_main([None])
+        self.assertFalse(any("still open" in n for n in self.notes))
+        self.client.get_all_positions.side_effect = OSError("no network")
+        self.run_main([None])
+        self.assertIn("Could not check for open day-trading positions", self.notes[-2])
+        self.assertEqual(self.notes[-1], "=== Bot stopped ===")
 
     def test_startup_takes_the_single_instance_lock_and_gives_it_back_at_the_end(self):
         self.run_main([None])

@@ -1,0 +1,8 @@
+# Streamlit settings for dashboard.py (read when it is started from this folder, as launch_dashboard.bat does).
+[server]
+address = "localhost"   # the setup form takes API keys: never listen on the network, only on this PC
+port = 8501
+headless = true         # no first-run e-mail prompt; launch_dashboard.bat opens the browser itself
+
+[browser]
+gatherUsageStats = false   # no usage statistics sent to Streamlit

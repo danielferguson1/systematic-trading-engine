@@ -1503,6 +1503,23 @@ def close_intraday() -> list:
     return closed
 
 
+def warn_left_open():
+    """At stop: alert any day-trading position the bot leaves behind (it was stopped before the close-out). Its only
+    guard is the GTC hard stop, and Alpaca works stop orders in regular hours only, so a gap at the open fills past
+    it. Swing and crypto are meant to be held. Never raises: it must not keep the bot from stopping."""
+    try:
+        keep = swing_symbols()
+        left = [f"{float(p.qty):g} {p.symbol}" for p in trading_client.get_all_positions()
+                if key(p.symbol) not in keep and p.asset_class != AssetClass.CRYPTO]
+    except Exception as e:
+        notify(f"[!] Could not check for open day-trading positions at stop ({type(e).__name__}: {e}). Check Alpaca.")
+        return
+    if left:
+        notify(f"[!] Stopped with day-trading positions still open: {', '.join(left)}. They are held overnight with "
+               f"only their hard stop, which does not trade outside regular hours: an overnight gap fills past it. "
+               f"Start the bot before 10:00 ET to close them, or close them on alpaca.markets.")
+
+
 def flatten_all_once(now):
     """End-of-day close-out, once a day. Marked done only after every close works."""
     if state["flatten_day"] == now.date():
@@ -1562,6 +1579,9 @@ def maybe_send_daily_summary(now):
 
 
 def key_pressed() -> bool:
+    """'q' or 's' in the console, or STOP_FILE (the dashboard's Stop button: a bot started there has no console)."""
+    if config.STOP_FILE.exists():
+        return True
     while msvcrt.kbhit():
         if msvcrt.getch().decode("utf-8", errors="ignore").lower() in ("q", "s"):
             return True
@@ -1588,6 +1608,10 @@ def check_config():
         raise SystemExit("ALPACA_PAPER is not true in .env, but this code only trades the paper account (paper=True is "
                          "fixed in bot.py). Going live is a deliberate code change, not a setting: see the go-live "
                          "conditions in INVESTOR_AUDIT.md.")
+    base_url = os.getenv("ALPACA_BASE_URL", "").strip().rstrip("/")
+    if base_url and base_url != "https://paper-api.alpaca.markets":
+        raise SystemExit(f"ALPACA_BASE_URL in .env is {base_url}, but this code only trades the paper account "
+                         f"(https://paper-api.alpaca.markets). Going live is a code change, not a setting.")
     if config.STRATEGY not in ("none", "orb", "sma_rsi", "momentum"):
         raise SystemExit(f"config.STRATEGY must be 'none', 'orb', 'sma_rsi' or 'momentum', not {config.STRATEGY!r}")
     # a slip in one of these would switch a protection off without a word: a daily kill at "3" never fires
@@ -1761,7 +1785,8 @@ def main():
     setup_logging()
     check_config()
     lock = single_instance()
-    db.init()
+    config.STOP_FILE.unlink(missing_ok=True)   # a stop asked of an earlier run; after the lock, so a copy that
+    db.init()                                  # refuses to start doesn't swallow a stop meant for the running one
     stream, thread = start_stream()
 
     notify(startup_banner())
@@ -1804,7 +1829,9 @@ def main():
                 break
 
     stream.stop()
+    warn_left_open()
     notify("=== Bot stopped ===")
+    config.STOP_FILE.unlink(missing_ok=True)
     lock.close()
 
 
