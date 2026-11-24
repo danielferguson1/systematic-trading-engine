@@ -2,6 +2,7 @@
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace as NS
+from typing import Any
 from unittest import mock
 
 import pandas as pd
@@ -15,7 +16,7 @@ from alpaca.trading.enums import AssetClass, OrderSide, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest
 
 SYMS = ["SPY", "QQQ", "IWM", "DIA"]
-_pinned = []
+_pinned: list[Any] = []   # the started config patches; mock's patch type is private
 
 
 def setUpModule():
@@ -110,7 +111,7 @@ class Orders(unittest.TestCase):
         self.assertEqual(swing.orders({"SPY": 0.7}, 10_300, {"SPY": 500.0}, {"SPY": 14.0}, {"SPY": True}), [])
 
     def test_exit_closes_everything_and_sells_come_first(self):
-        plan = swing.orders({"SPY": 0.0, "QQQ": 0.075, "IWM": 0.0}, 10_000, {"SPY": 500.0, "QQQ": 400.0, "IWM": 1.0},
+        plan = swing.orders({"QQQ": 0.075, "SPY": 0.0, "IWM": 0.0}, 10_000, {"SPY": 500.0, "QQQ": 400.0, "IWM": 1.0},
                             {"SPY": 3.33333, "QQQ": 0.0}, {"SPY": True, "QQQ": True, "IWM": True})
         self.assertEqual(plan, [("SPY", -3.33333), ("QQQ", 1.875)])    # IWM: nothing held, nothing to do
 
@@ -202,11 +203,31 @@ class SwingCycle(BotTestCase):
         # equity $100k x 70% / $160 live price
         self.assertEqual((req.symbol, req.side, req.qty, req.time_in_force), ("SPY", OrderSide.BUY, 437.5,
                                                                               TimeInForce.DAY))
-        self.assertTrue(req.client_order_id.startswith("swg-20261106-SPY-"))
+        self.assertEqual(req.client_order_id, "swg-20261106-SPY-buy")   # one per symbol, side and day
         logged = [c.kwargs for c in bot.db.log.call_args_list if c.args == ("orders",)]
         self.assertEqual((logged[0]["note"], logged[0]["limit_price"]), ("swing: market, target 70.0%", 160.0))
         self.assertEqual(sum(c.args == ("decisions",) for c in bot.db.log.call_args_list), 4)
         self.assertIn("SPY $160.00: trend in", self.notes[-1])
+
+    def test_daily_kill_switch_skips_buys_but_still_exits(self):
+        bot.state["kill"] = "day"
+        self.run_cycle()                                    # uptrend: would buy 437.5 SPY
+        self.client.submit_order.assert_not_called()
+        self.assertIn("SPY: buy of 437.5 skipped, the daily loss kill switch is on", self.notes[-1])
+        self.assertEqual(bot.state["swing_day"], TODAY)     # decided: not retried every minute
+        bot.state.update(swing_day=None, swing_tried=None)
+        self.closes = pd.DataFrame({s: history("down") for s in SYMS})
+        self.prices = {s: 140.0 for s in SYMS}
+        self.client.get_all_positions.return_value = [NS(symbol="SPY", qty="10.5")]
+        self.run_cycle()                                    # trend exit: a kill switch never holds back a sell
+        self.client.close_position.assert_called_once_with("SPY")
+
+    def test_daily_kill_switch_still_trims_an_oversized_position(self):
+        bot.state["kill"] = "day"
+        self.client.get_all_positions.return_value = [NS(symbol="SPY", qty="800")]   # target is 437.5
+        self.run_cycle()
+        req = self.client.submit_order.call_args.args[0]
+        self.assertEqual((req.symbol, req.side, req.qty), ("SPY", OrderSide.SELL, 362.5))
 
     def test_trend_exit_closes_the_whole_position(self):
         self.closes = pd.DataFrame({s: history("down") for s in SYMS})
@@ -233,6 +254,15 @@ class SwingCycle(BotTestCase):
         self.client.close_position.assert_not_called()
         self.assertIn("dip trade on -> 7.5% of equity", self.notes[-1])
 
+    def test_a_buy_past_the_exposure_cap_is_refused_and_retried(self):
+        # another position at 1.5x equity (day trading gone wrong, say): the swing buy must not make it 2.2x
+        self.client.get_all_positions.return_value = [NS(symbol="AAPL", qty="600", market_value="150000")]
+        with self.assertRaisesRegex(RuntimeError, r"swing: SPY: RuntimeError: entry in SPY refused: positions "
+                                                  r"\$150,000 \+ this order \$70,000 would exceed 2.1x"):
+            self.run_cycle()
+        self.client.submit_order.assert_not_called()
+        self.assertIsNone(bot.state["swing_day"])           # not done: retried within the window
+
     def test_holding_the_target_places_nothing(self):
         self.client.get_all_positions.return_value = [NS(symbol="SPY", qty="437.5")]
         self.run_cycle()
@@ -247,7 +277,8 @@ class SwingCycle(BotTestCase):
 
     def test_stale_price_skips_that_symbol_then_raises_for_a_retry(self):
         self.ages["QQQ"] = timedelta(hours=1)
-        self.client.get_all_positions.return_value = [NS(symbol="QQQ", qty="5")]   # held, but unpriced: kept
+        self.client.get_all_positions.return_value = [NS(symbol="QQQ", qty="5", market_value="800")]   # held, but
+        # unpriced: kept
         with self.assertRaisesRegex(RuntimeError, "QQQ: no fresh price"):
             self.run_cycle()
         self.assertEqual([c.args[0].symbol for c in self.client.submit_order.call_args_list], ["SPY"])

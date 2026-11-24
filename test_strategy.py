@@ -97,6 +97,32 @@ class Metrics(unittest.TestCase):
                  ("X", "sell", 10, 120, "c"), ("X", "sell", 5, 120, "c")]
         self.assertEqual(metrics.round_trips(fills), [250.0])  # 10*20 + 5*10
 
+    def test_slippage_is_cost_in_bps_of_the_decision_price(self):
+        orders = [("a", "buy", 100.0, "entry: momentum long"),    # filled 60 @ 100.10 + 40 @ 100.20 = 100.14
+                  ("b", "sell", 100.0, "momentum: exit"),          # sold at 99.95: got less
+                  ("c", "sell", 100.0, "swing: market, target 0.0%"),   # sold at 100.05: better than decided
+                  ("d", "buy", 100.0, "entry: momentum long"),     # never filled
+                  ("e", "buy", None, "close position")]            # no decision price
+        fills = [("QQQ", "buy", 60, 100.10, "a"), ("QQQ", "buy", 40, 100.20, "a"), ("QQQ", "sell", 100, 99.95, "b"),
+                 ("SPY", "sell", 10, 100.05, "c"), ("QQQ", "buy", 5, 101.0, "e"), ("QQQ", "sell", 5, 101.0, "zz")]
+        got = metrics.slippage(orders, fills)
+        self.assertEqual([note for note, _ in got], ["entry: momentum long", "momentum: exit",
+                                                     "swing: market, target 0.0%"])
+        for (_, bps), want in zip(got, [14.0, 5.0, -5.0], strict=True):
+            self.assertAlmostEqual(bps, want, places=6)
+        self.assertEqual(metrics.slippage_line("x", []), "x: no filled orders yet")
+        self.assertEqual(metrics.slippage_line("x", [1.0, 3.0]),
+                         "x: +2.0 bps a side on average over 2 orders (worst +3.0)")
+
+    def test_slippage_of_short_entries_stop_outs_and_close_outs(self):
+        orders = [("s", "sell", 100.0, "entry: momentum short"),       # shorted at 100.05: better than decided
+                  ("t", "sell", 97.0, "momentum protective stop"),      # stopped out at 96.90, through the stop
+                  ("c", "buy", 99.0, "close position (momentum)")]      # the short closed at 99.02 at 15:50
+        fills = [("QQQ", "sell", 10, 100.05, "s"), ("QQQ", "sell", 10, 96.90, "t"), ("QQQ", "buy", 10, 99.02, "c")]
+        for (_, bps), want in zip(metrics.slippage(orders, fills), [-5.0, 0.10 / 97 * 1e4, 0.02 / 99 * 1e4],
+                                  strict=True):
+            self.assertAlmostEqual(bps, want, places=6)
+
     def test_drawdown(self):
         eq = pd.Series([100, 120, 90, 130], index=pd.date_range("2026-01-01", periods=4, tz="UTC"))
         self.assertAlmostEqual(metrics.summarize(eq, [])["max_drawdown"], -0.25)

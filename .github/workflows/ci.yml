@@ -1,0 +1,17 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: windows-latest   # bot.py imports msvcrt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m unittest   # offline: Alpaca is mocked, no keys needed
+      - run: ruff check .
+      - run: mypy
+      - run: python mutation_check.py   # every money guard switched off in turn: a test must notice each one

@@ -14,8 +14,8 @@ def round_trips(fills) -> list[float]:
     FIFO-matches each fill against open lots on the other side (longs and shorts); returns realized P&L per
     closing order. A sell with nothing to close opens a short, except in LONG_ONLY symbols, where it can only be
     a position opened before logging began and is ignored."""
-    lots = defaultdict(deque)   # symbol -> [signed qty, price]; all lots of a symbol share one sign
-    pnl_by_order = {}
+    lots: dict = defaultdict(deque)   # symbol -> [signed qty, price]; all lots of a symbol share one sign
+    pnl_by_order: dict = {}
     for symbol, side, qty, price, order_id in fills:
         sign = 1 if side == "buy" else -1
         remaining, pnl, matched = qty, 0.0, False
@@ -33,6 +33,29 @@ def round_trips(fills) -> list[float]:
         if remaining > 1e-9 and not (sign < 0 and symbol in LONG_ONLY):
             lots[symbol].append([remaining * sign, price])
     return list(pnl_by_order.values())
+
+
+def slippage(orders, fills) -> list[tuple[str, float]]:
+    """What execution really cost, per order, against the price the bot decided on.
+    orders: (order_id, side 'buy'/'sell', decision price, note) in time order; fills: as for round_trips().
+    Returns (note, bps) per order that filled: its quantity-weighted fill price against the decision price,
+    positive = worse than decided (paid more on a buy, got less on a sell). The backtest's cost per side is the
+    number to compare it with."""
+    got: dict = defaultdict(lambda: [0.0, 0.0])   # order_id -> [qty, qty x price]
+    for _, _, qty, price, order_id in fills:
+        got[order_id][0] += qty
+        got[order_id][1] += qty * price
+    out = []
+    for order_id, side, decided, note in orders:
+        qty, value = got.get(order_id, (0.0, 0.0))
+        if qty > 0 and decided:
+            out.append((note, (1 if side == "buy" else -1) * (value / qty - decided) / decided * 1e4))
+    return out
+
+
+def slippage_line(name: str, bps: list[float]) -> str:
+    return (f"{name}: {sum(bps) / len(bps):+.1f} bps a side on average over {len(bps)} orders "
+            f"(worst {max(bps):+.1f})") if bps else f"{name}: no filled orders yet"
 
 
 def summarize(equity: pd.Series, trade_pnls: list[float]) -> dict:

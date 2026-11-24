@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS orders (ts TEXT, symbol TEXT, side TEXT, qty REAL, li
 CREATE TABLE IF NOT EXISTS fills (ts TEXT, symbol TEXT, side TEXT, qty REAL, price REAL, order_id TEXT, event TEXT);
 -- risk committed by each entry (qty x entry-to-stop), and refunds for the unfilled part of cancelled entries
 CREATE TABLE IF NOT EXISTS risk (ts TEXT, symbol TEXT, order_id TEXT, qty REAL, risk_usd REAL, note TEXT);
+-- state that must survive a restart: equity high-water mark, the day a kill switch fired
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 """
 
 
@@ -37,11 +39,39 @@ def log(table: str, **row):
         conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", list(row.values()))
 
 
+def get(k: str) -> str | None:
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT v FROM kv WHERE k = ?", (k,)).fetchone()
+    return row[0] if row else None
+
+
+def put(k: str, v) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (k, str(v)))
+
+
 def fills(since: str = ""):
     """since: UTC ISO timestamp; '' = all."""
     with closing(_connect()) as conn:
         return conn.execute("SELECT symbol, side, qty, price, order_id FROM fills WHERE ts >= ? ORDER BY ts",
                             (since,)).fetchall()
+
+
+def filled_by_order(since: str) -> dict:
+    """{order_id: (quantity, quantity x price)} of the fills logged since `since`."""
+    with closing(_connect()) as conn:
+        return {oid: (q, v) for oid, q, v in conn.execute(
+            "SELECT order_id, SUM(qty), SUM(qty * price) FROM fills WHERE ts >= ? GROUP BY order_id", (since,))}
+
+
+def priced_orders(since: str = ""):
+    """Momentum and swing orders sent at a known decision price: (order_id, side, decision price, note), oldest
+    first. For metrics.slippage()."""
+    with closing(_connect()) as conn:
+        return conn.execute(
+            "SELECT order_id, side, limit_price, note FROM orders WHERE ts >= ? AND order_id IS NOT NULL "
+            "AND limit_price IS NOT NULL AND (note LIKE '%momentum%' OR note LIKE 'swing:%') ORDER BY ts",
+            (since,)).fetchall()
 
 
 def count_since(table: str, since: str, column: str, like: str) -> int:

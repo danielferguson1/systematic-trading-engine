@@ -7,21 +7,31 @@ Crypto (TRADE_CRYPTO): SMA/RSI on BTC/USD 24/7. Alpaca has no brackets for crypt
 order (re-checked every scan) and the take-profit is checked in code at each bar close.
 Qwen can only veto an SMA/RSI or crypto BUY after reading recent headlines.
 """
+import contextlib
 import csv
 import io
 import json
+import logging
+import math
 import os
 import re
+import statistics
+import sys
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
+from typing import Any
 
 import msvcrt
 import pandas as pd
 import requests
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
 from alpaca.data.enums import Adjustment, DataFeed, MostActivesBy
@@ -47,6 +57,28 @@ import orb
 import strategy
 import swing
 
+SECRETS = ("ALPACA_API_KEY", "ALPACA_SECRET_KEY", "TELEGRAM_BOT_TOKEN", "ALPHAVANTAGE_API_KEY", "HEARTBEAT_URL")
+
+
+def scrub(text: str) -> str:
+    """Blank out the .env secrets wherever they turn up in a message: an exception text that quotes the URL it
+    called carries the key or token inside it, and messages go to bot.log and Telegram."""
+    for name in SECRETS:
+        value = os.getenv(name)
+        if value and len(value) >= 8:   # shorter than any real key: not worth mangling ordinary words for
+            text = text.replace(value, "***")
+    return text
+
+
+class _Scrub(logging.Filter):
+    def filter(self, record):
+        record.msg, record.args = scrub(record.getMessage()), None
+        return True
+
+
+log = logging.getLogger("bot")   # main() sends it to the console and bot.log; under test it has no handlers
+log.addFilter(_Scrub())
+
 load_dotenv()
 API_KEY, SECRET_KEY = os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY")
 if not (API_KEY and SECRET_KEY):
@@ -58,6 +90,27 @@ crypto_client = CryptoHistoricalDataClient(API_KEY, SECRET_KEY)
 news_client = NewsClient(API_KEY, SECRET_KEY)
 screener_client = ScreenerClient(API_KEY, SECRET_KEY)
 NY = "America/New_York"
+
+
+class _Timeout(HTTPAdapter):
+    """alpaca-py sends its requests with no timeout, so one stalled connection would freeze the whole bot: no
+    decisions, no close-out, no kill switch, no alert. Every Alpaca call gets a timeout here."""
+
+    def send(self, request, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = config.HTTP_TIMEOUT
+        return super().send(request, **kwargs)
+
+
+# A request that never reached Alpaca (connection error) is retried whatever it is. One that was sent and got no
+# reply is retried only if it is a GET: an order that timed out may have been accepted. 429 and 504 replies are
+# retried by the SDK itself.
+# respect_retry_after_header=False: otherwise urllib3 swallows a 429 that carries Retry-After and the SDK never sees it.
+_RETRY = Retry(total=3, connect=3, read=1, status=0, other=0, allowed_methods=frozenset({"GET"}), backoff_factor=0.5,
+               respect_retry_after_header=False)
+for _client in (trading_client, data_client, crypto_client, news_client, screener_client):
+    _client._session.mount("https://", _Timeout(max_retries=_RETRY))   # an AttributeError here means the SDK
+    # changed: stop rather than trade without timeouts
 
 
 # ---------- symbols ----------
@@ -108,7 +161,8 @@ def et_day_start(now) -> str:
 
 def notify(msg: str):
     """Print, and send to Telegram if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set."""
-    print(msg)
+    msg = scrub(msg)
+    log.info(msg)
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not (token and chat_id):
         return
@@ -116,7 +170,116 @@ def notify(msg: str):
         requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
                       data={"chat_id": chat_id, "text": msg}, timeout=10).raise_for_status()
     except requests.RequestException as e:
-        print(f"   (alert failed: {type(e).__name__})")  # str(e) would print the token-bearing URL
+        log.info(f"   (alert failed: {type(e).__name__})")  # str(e) would print the token-bearing URL
+
+
+# ---------- kill switches (whole account, every strategy) ----------
+
+def kill_switch(now) -> str | None:
+    """Checked at the top of every loop, before anything trades. Returns
+    'halt': HALT_FILE exists (made by hand, or written here when equity is KILL_DRAWDOWN_PCT below its high-water mark);
+    'day':  equity was KILL_DAILY_LOSS_PCT below yesterday's close at some point today (kept in trades.db, so a
+            recovery or a restart doesn't re-arm trading);
+    None:   trade.
+    An account read that makes no sense raises (retried in 60s): the bot never liquidates on it."""
+    if config.HALT_FILE.exists():
+        return "halt"
+    def read():
+        account = trading_client.get_account()
+        equity, last_equity = float(account.equity), float(account.last_equity)
+        if not (equity > 0 and last_equity > 0):   # also catches NaN
+            raise RuntimeError(f"account reads equity ${equity:,.2f}, yesterday ${last_equity:,.2f}: not acting on it")
+        return equity, last_equity
+    equity, last_equity = read()
+    peak = max(float(db.get("peak_equity") or 0), equity)
+    if equity <= peak * (1 - config.KILL_DRAWDOWN_PCT):
+        time.sleep(5)   # liquidating everything is one-way: a single bad read must not do it
+        equity, last_equity = read()
+    if equity <= peak * (1 - config.KILL_DRAWDOWN_PCT):
+        reason = (f"equity ${equity:,.2f} is {1 - equity / peak:.1%} below its high of ${peak:,.2f} "
+                  f"(limit {config.KILL_DRAWDOWN_PCT:.0%}), {now:%Y-%m-%d %H:%M}")
+        config.HALT_FILE.write_text(reason)
+        return "halt"
+    if peak == equity:
+        db.put("peak_equity", peak)
+    today = et(now).date().isoformat()
+    if db.get("kill_day") == today:
+        return "day"
+    if equity <= last_equity * (1 - config.KILL_DAILY_LOSS_PCT):
+        db.put("kill_day", today)
+        notify(f"[KILL] Daily loss kill switch: equity ${equity:,.2f} is {1 - equity / last_equity:.1%} below "
+               f"yesterday's close ${last_equity:,.2f} (limit {config.KILL_DAILY_LOSS_PCT:.0%}). Closing intraday "
+               f"positions; nothing that adds risk is placed until the next session. Swing exits still run.")
+        return "day"
+    return None
+
+
+def halt_account():
+    """Halted: cancel every order and close every position, swing and crypto included. Runs when the halt starts, then
+    again whenever a position is left with no order of its own working (a close Alpaca refused, a late fill).
+    Raises if a close is refused, so the main loop alerts and retries in 60s."""
+    first = not state["halted"]
+    if not first and not ({key(p.symbol) for p in trading_client.get_all_positions()}
+                          - {key(o.symbol) for o in open_orders()}):
+        return
+    db.put("peak_equity", 0)   # once a human deletes the file, the drawdown is measured from that day's equity
+    results = trading_client.close_all_positions(cancel_orders=True)
+    if first:
+        state["halted"] = True
+        why = config.HALT_FILE.read_text(errors="replace").strip() or "HALT file created by hand"
+        notify(f"[HALT] {why}. Every order cancelled, {len(results)} position(s) closing. Nothing trades until "
+               f"{config.HALT_FILE} is deleted.")
+    failed = [f"{r.symbol} (status {r.status})" for r in results if r.status != 200]
+    if failed:
+        raise RuntimeError(f"HALT: Alpaca refused to close {', '.join(failed)}. STILL HELD, check Alpaca now")
+
+
+def submit_entry(request, price: float):
+    """Every order that adds risk goes through here, so no entry path can get past a kill switch or the exposure
+    cap. `price`: what one share or coin costs now (a market order carries no price of its own). A refused entry
+    raises: the order is never shrunk to fit. If the account can't be read, nothing is sent."""
+    sym = request.symbol
+    if state["kill"]:
+        raise RuntimeError(f"kill switch on ({state['kill']}): entry in {sym} refused")
+    qty = float(request.qty or 0)
+    if not (qty > 0 and price > 0 and math.isfinite(qty * price)):   # also catches NaN
+        raise RuntimeError(f"entry in {sym} refused: {qty:g} at ${price:,.2f} is not an order")
+    equity = float(trading_client.get_account().equity or "nan")   # nan: a number Alpaca left out refuses the entry
+    # shortcut: counts positions, not entries sent seconds ago that Alpaca hasn't booked yet; one pass of the bot
+    # sends at most ~1x equity of those, so the cap can be overshot by that much for a moment. Count open entry
+    # orders too if a strategy ever sends resting entries this large.
+    gross = sum((abs(float(p.market_value or "nan")) for p in trading_client.get_all_positions()), 0.0)
+    if not gross + qty * price <= config.MAX_GROSS_EXPOSURE * equity:
+        raise RuntimeError(f"entry in {sym} refused: positions ${gross:,.0f} + this order ${qty * price:,.0f} would "
+                           f"exceed {config.MAX_GROSS_EXPOSURE:g}x equity ${equity:,.0f}")
+    return send_order(request)
+
+
+DEAD = {OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED}
+
+
+def send_order(request):
+    """submit_order, made safe to repeat. Every order carries a client_order_id, and Alpaca refuses a second order
+    with the same id. So a copy (the SDK re-sends on a 429 or 504 reply; the bot retries when a reply was lost)
+    can't become a second position: the refusal is answered with the order that is already there. If that order
+    ended without filling, this raises instead of quietly sending the decision again under a new id."""
+    if not getattr(request, "client_order_id", None):
+        request.client_order_id = f"bot-{uuid.uuid4().hex}"
+    try:
+        return trading_client.submit_order(request)
+    except APIError as e:
+        if e.status_code != 422 or "client_order_id" not in str(e):
+            raise
+    order = trading_client.get_order_by_client_id(request.client_order_id)
+    same = (key(order.symbol) == key(request.symbol) and order.side == request.side
+            and abs(float(order.qty or 0) - float(request.qty or 0)) < 1e-9)
+    if order.status in DEAD or not same:   # not the same live order: never pass it off as this one
+        raise RuntimeError(f"order {request.client_order_id} was already sent ("
+                           f"{getattr(order.status, 'value', order.status)}, {float(order.qty or 0):g} of which "
+                           f"{float(getattr(order, 'filled_qty', 0) or 0):g} filled); not sending "
+                           f"{float(request.qty or 0):g} again under the same id")
+    log.info(f"   order {request.client_order_id} was already at Alpaca: using it, not sending a second one")
+    return order
 
 
 # ---------- fills (event-driven via websocket) ----------
@@ -173,7 +336,7 @@ def latest_quote(symbol: str):
         StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=config.DATA_FEED))[symbol]
 
 
-_assets = {}
+_assets: dict = {}
 
 
 def asset_limits(symbol: str) -> tuple[float, float]:
@@ -204,10 +367,13 @@ an exchange hack or outage, or a sharp breaking-news move. Ordinary news is not 
 
 Respond ONLY with JSON: {{"veto": true or false, "reason": "short reason"}}"""
     resp = requests.post(f"{config.OLLAMA_HOST}/api/generate",
-                         json={"model": config.OLLAMA_MODEL, "prompt": prompt, "format": "json", "stream": False},
+                         json={"model": config.OLLAMA_MODEL, "prompt": prompt, "format": "json", "stream": False,
+                               "think": False,   # Qwen 3 reasons before it answers unless told not to: seconds lost
+                               "keep_alive": config.OLLAMA_KEEP_ALIVE},
                          timeout=60)
     resp.raise_for_status()
-    answer = json.loads(resp.json()["response"])
+    # a reasoning block that got through anyway is cut out before the answer is read
+    answer = json.loads(re.sub(r"<think>.*?</think>", "", resp.json()["response"], flags=re.DOTALL))
     if not isinstance(answer.get("veto"), bool):
         raise ValueError(f"bad LLM answer: {answer}")
     news_check_status(None)
@@ -253,7 +419,7 @@ def service_status(name: str, error: Exception | None, down_msg: str):
 # ---------- earnings calendar (code, not the LLM) ----------
 
 EARNINGS_URL = "https://www.alphavantage.co/query"
-_earnings = {}  # New York date fetched -> {report date: set of symbols}
+_earnings: dict = {}  # New York date fetched -> {report date: set of symbols}
 
 
 def parse_earnings(text: str) -> dict:
@@ -262,7 +428,7 @@ def parse_earnings(text: str) -> dict:
     text = text.strip()
     if not text.startswith("symbol,"):
         raise ValueError(f"unexpected calendar response: {text[:200]}")
-    out = {}
+    out: dict = {}
     for row in csv.DictReader(io.StringIO(text)):
         if row.get("symbol") and row.get("reportDate"):
             out.setdefault(date.fromisoformat(row["reportDate"]), set()).add(row["symbol"].strip().upper())
@@ -434,7 +600,7 @@ def orb_place(ctx):
         return
     if minutes >= config.ORB_PLACE_BY or prep.get("day") != today:
         state["orb_placed"] = today
-        notify(f"[ORB] No entries today: " + ("universe not ready" if prep.get("day") != today
+        notify("[ORB] No entries today: " + ("universe not ready" if prep.get("day") != today
                                               else f"bot wasn't running at 9:35 (now {now:%H:%M})"))
         return
     if ctx["loss_hit"]:
@@ -462,9 +628,9 @@ def orb_place(ctx):
     for p in fitting:
         side = OrderSide.BUY if p.side == "long" else OrderSide.SELL
         try:
-            order = trading_client.submit_order(StopOrderRequest(
+            order = submit_entry(StopOrderRequest(
                 symbol=p.symbol, qty=p.qty, side=side, time_in_force=TimeInForce.DAY, stop_price=p.trigger,
-                client_order_id=f"{ORB_ENTRY}{today:%Y%m%d}-{p.symbol}"))
+                client_order_id=f"{ORB_ENTRY}{today:%Y%m%d}-{p.symbol}"), p.trigger)
         except Exception as e:
             skipped.append(f"{p.symbol} (rejected: {str(e)[:60]})")
             continue
@@ -550,7 +716,7 @@ def orb_cycle(ctx):
 # ---------- swing: index ETFs held for days to months (swing.py has the rules) ----------
 
 SWING_PREFIX = "swg-"   # client_order_id prefix
-_fractionable = {}
+_fractionable: dict = {}
 
 
 def fractionable(symbol: str) -> bool:
@@ -626,14 +792,18 @@ def swing_cycle(ctx):
         if s in busy:
             lines.append(f"{s}: an order is already open, left alone")
             continue
+        if qty > 0 and state["kill"]:
+            lines.append(f"{s}: buy of {qty:g} skipped, the daily loss kill switch is on")
+            continue
         side = OrderSide.BUY if qty > 0 else OrderSide.SELL
         try:
             if target[s] <= 0:
                 order = trading_client.close_position(s)   # the whole position, fractional part included
-            else:
-                order = trading_client.submit_order(MarketOrderRequest(
+            else:   # a sell only reduces risk: it is never held back by a kill switch
+                request = MarketOrderRequest(
                     symbol=s, qty=abs(qty), side=side, time_in_force=TimeInForce.DAY,
-                    client_order_id=f"{SWING_PREFIX}{today:%Y%m%d}-{s}-{uuid.uuid4().hex[:8]}"))
+                    client_order_id=f"{SWING_PREFIX}{today:%Y%m%d}-{s}-{side.value}")   # one a day: a retry can't
+                order = submit_entry(request, live[s]) if qty > 0 else send_order(request)   # place it twice
         except Exception as e:
             failed.append(f"{s}: {type(e).__name__}: {e}")
             continue
@@ -654,7 +824,11 @@ def swing_cycle(ctx):
 # ---------- momentum: intraday trend on one ETF (momentum.py has the rules) ----------
 
 MOM_PREFIX = "mom-"   # client_order_id prefix
-_mom = {}             # today's session times, yesterday's close and noise area; rebuilt each session
+_mom: dict = {}       # today's session times, yesterday's close and noise area; rebuilt each session
+
+
+def is_mom(order) -> bool:
+    return (getattr(order, "client_order_id", None) or "").startswith(MOM_PREFIX)
 
 
 def momentum_prepare(now) -> dict:
@@ -664,7 +838,8 @@ def momentum_prepare(now) -> dict:
     if _mom.get("day") == today:
         return _mom
     sym = config.MOMENTUM_SYMBOL
-    cal = trading_client.get_calendar(GetCalendarRequest(start=today - timedelta(days=45), end=today))
+    cal: list[Any] = list(trading_client.get_calendar(GetCalendarRequest(start=today - timedelta(days=45),
+                                                                         end=today)))
     if not cal or cal[-1].date != today:
         raise RuntimeError(f"momentum: {today} is not a session in Alpaca's calendar")
     past = cal[-1 - config.MOMENTUM_LOOKBACK:-1]
@@ -688,30 +863,109 @@ def momentum_prepare(now) -> dict:
     return _mom
 
 
-def momentum_trade(sym: str, held: float, goal: int, price: float, today) -> list[str]:
+def momentum_trade(sym: str, held: float, goal: int, price: float, today, check: int) -> list[str]:
     """Market orders from `held` to `goal` shares. A flip goes in two steps, because Alpaca won't sell more than a
     long holds (or buy more than a short owes) in one order: the close must fill before the new side opens."""
-    if open_orders(sym):
+    orders = open_orders(sym)
+    if any(not getattr(o, "stop_price", None) for o in orders):
         raise RuntimeError(f"momentum: an order in {sym} is still open; not adding another")
     done = []
-    if held and (goal == 0 or (held > 0) != (goal > 0)):
-        order = trading_client.close_position(key(sym))   # the whole position, fractional part included
-        filled = wait_for_order(order.id)
-        db.log("orders", symbol=key(sym), side="sell" if held > 0 else "buy", qty=abs(held), limit_price=price,
-               order_id=str(order.id), note="momentum: exit")
-        if filled < abs(held) - 1e-9:
-            raise RuntimeError(f"momentum: closing {sym} filled {filled:g} of {abs(held):g}")
-        done.append(f"{'SELL' if held > 0 else 'BUY'} {abs(held):g} to close")
-        held = 0
-    if goal != held:
-        qty, side = abs(goal - held), OrderSide.BUY if goal > held else OrderSide.SELL
-        order = trading_client.submit_order(MarketOrderRequest(
-            symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY,
-            client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{uuid.uuid4().hex[:8]}"))
-        db.log("orders", symbol=key(sym), side=side.value, qty=qty, limit_price=price, order_id=str(order.id),
-               note=f"entry: momentum {'long' if goal > 0 else 'short'}")
-        done.append(f"{side.value.upper()} {qty:g}")
+    try:
+        if orders and not cancel_and_wait(sym, orders):   # the hard stop reserves the shares: it goes first
+            raise RuntimeError(f"momentum: the stop in {sym} is still open after its cancel")
+        if held and (goal == 0 or (held > 0) != (goal > 0)):
+            order = trading_client.close_position(key(sym))   # the whole position, fractional part included
+            filled = wait_for_order(order.id)
+            db.log("orders", symbol=key(sym), side="sell" if held > 0 else "buy", qty=abs(held), limit_price=price,
+                   order_id=str(order.id), note="momentum: exit")
+            if filled < abs(held) - 1e-9:
+                raise RuntimeError(f"momentum: closing {sym} filled {filled:g} of {abs(held):g}")
+            done.append(f"{'SELL' if held > 0 else 'BUY'} {abs(held):g} to close")
+            held = 0
+        if goal != held:
+            qty, side = abs(goal - held), OrderSide.BUY if goal > held else OrderSide.SELL
+            order = submit_entry(MarketOrderRequest(
+                symbol=sym, qty=qty, side=side, time_in_force=TimeInForce.DAY,
+                client_order_id=f"{MOM_PREFIX}{today:%Y%m%d}-{check}-{side.value}"), price)   # one per decision
+            db.log("orders", symbol=key(sym), side=side.value, qty=qty, limit_price=price, order_id=str(order.id),
+                   note=f"entry: momentum {'long' if goal > 0 else 'short'}")
+            done.append(f"{side.value.upper()} {qty:g}")
+            wait_for_order(order.id)   # the stop below needs the fill
+    except Exception:
+        try:   # whatever is still held gets its stop back; the failed step, not this, is what gets reported
+            ensure_momentum_stop(sym)
+        except Exception as e:
+            notify(f"[!] {sym}: the hard stop could not be put back after a failed trade ({type(e).__name__}: {e}). "
+                   f"Retrying at the next scan.")
+        raise
+    ensure_momentum_stop(sym)
     return done
+
+
+def ensure_momentum_stop(sym: str) -> str:
+    """Keep one stop order at Alpaca for the whole momentum position, MOMENTUM_STOP_PCT from its average entry price:
+    its protection between decisions and when the bot is down (GTC, so it outlives a missed close-out). If the price
+    is already past the stop, closes the position instead. With no position, cancels any stop left behind (the
+    position was closed by hand, say): a stop order with nothing to protect would open a new position when hit."""
+    stops = [o for o in open_orders(sym) if getattr(o, "stop_price", None)]
+    try:
+        pos = trading_client.get_open_position(key(sym))
+    except APIError as e:
+        if e.status_code != 404:
+            raise
+        if stops and not cancel_and_wait(sym, stops):
+            raise RuntimeError(f"momentum: {sym} is flat but its old stop is still open after a cancel") from e
+        return "flat"
+    qty = float(pos.qty)
+    stop = momentum.stop_price(float(pos.avg_entry_price), qty)
+    if stop is None:
+        return "stop off"
+    exit_side = OrderSide.SELL if qty > 0 else OrderSide.BUY
+    if (len(stops) == 1 and stops[0].side == exit_side and abs(float(stops[0].qty) - abs(qty)) < 1e-9
+            and abs(float(stops[0].stop_price) - stop) < 0.005):
+        return "stop in place"
+    price = float(pos.current_price or pos.avg_entry_price)
+    if (qty > 0 and price <= stop) or (qty < 0 and price >= stop):
+        flatten(sym)
+        notify(f"[STOP] {sym}: ${price:,.2f} is already past the hard stop ${stop:,.2f}; closed {qty:g}.")
+        return "already past the stop: closed"
+    if not cancel_and_wait(sym, stops):
+        raise RuntimeError(f"momentum: old stop in {sym} still open after its cancel; not placing a second one")
+    order = place_stop(sym, abs(qty), stop, exit_side, client_id=f"{MOM_PREFIX}stop-{uuid.uuid4().hex[:12]}")
+    db.log("orders", symbol=key(sym), side=exit_side.value, qty=abs(qty), stop_price=stop, limit_price=stop,
+           order_id=str(order.id), note="momentum protective stop")   # limit_price: what a fill is measured against
+    log.info(f"   {sym}: hard stop at ${stop:,.2f} for {abs(qty):g} (entry ${float(pos.avg_entry_price):,.2f})")
+    return f"placed stop {stop:.2f}"
+
+
+def day_trading_slippage(since: str = "") -> list[float]:
+    """bps per filled day-trading order since `since`, oldest first: how much worse it filled than decided."""
+    return [bps for note, bps in metrics.slippage(db.priced_orders(since), db.fills(since)) if "momentum" in note]
+
+
+def day_trading_too_costly() -> str | None:
+    """Why day trading has to stand down, or None. It stands down once its measured cost is clearly above
+    SLIPPAGE_STOP_BPS, where the backtest has nothing left: over its last SLIPPAGE_STOP_WINDOW filled orders (at
+    least SLIPPAGE_STOP_ORDERS of them), the average slippage is above the limit by more than two standard errors.
+    One order's figure is mostly noise (the price moves between the decision and the fill), so the plain average of
+    a few dozen would trip by luck. Once tripped it stays tripped, in trades.db, until SLIPPAGE_SINCE is moved: the
+    exit it causes is itself an order, and must not be what switches trading back on."""
+    limit, since = config.SLIPPAGE_STOP_BPS, config.SLIPPAGE_SINCE
+    if not limit:
+        return None
+    tripped_since, _, why = (db.get("stood_down") or "").partition("|")
+    if why and tripped_since == since:
+        return why
+    slips = day_trading_slippage(since)[-config.SLIPPAGE_STOP_WINDOW:]
+    n = len(slips)
+    if n < config.SLIPPAGE_STOP_ORDERS:
+        return None
+    mean, err = statistics.fmean(slips), statistics.stdev(slips) / math.sqrt(n)
+    if mean - 2 * err <= limit:
+        return None
+    why = f"its last {n} orders filled {mean:+.1f} bps a side worse than decided (+/- {err:.1f}; limit {limit:g})"
+    db.put("stood_down", f"{since}|{why}")
+    return why
 
 
 def momentum_cycle(ctx):
@@ -721,7 +975,7 @@ def momentum_cycle(ctx):
     with them); its risk is the size and the trailing stops. The close-out flattens it; a position still open from an
     earlier session (the bot was off at the close-out) is closed before the first decision. Raises on missing or
     stale data, so the main loop retries in 60s while the check is still due."""
-    if config.STRATEGY != "momentum":
+    if config.STRATEGY != "momentum" or state["kill"]:   # daily kill: the main loop has closed the position
         return
     sym = config.MOMENTUM_SYMBOL
     now = et(ctx["now"])
@@ -736,6 +990,7 @@ def momentum_cycle(ctx):
         return
     due = [m for m in checks if m <= minutes < m + 5 and m not in st["done"]]
     if not due:
+        ensure_momentum_stop(sym)   # every scan: after a restart, a rejected stop, a partial fill, a close by hand
         return
     m = due[-1]
     raw = data_client.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=TimeFrame.Minute,
@@ -752,24 +1007,34 @@ def momentum_cycle(ctx):
     o, sig = momentum.session_open(bars, st["open"]), st["sigma"][k]
     if pd.isna(sig) or pd.isna(price) or pd.isna(vwap):
         st["done"].add(m)
-        print(f"-> {sym}: momentum {now:%H:%M} skipped (no noise area or price at minute {k + 1})")
+        log.info(f"-> {sym}: momentum {now:%H:%M} skipped (no noise area or price at minute {k + 1})")
         return
     if st["shares"] is None:
         st["shares"] = momentum.shares(ctx["last_equity"], o)
     upper, lower = momentum.bands(o, st["prev"], sig)
     want = momentum.target(price, vwap, upper, lower)
+    costly = day_trading_too_costly()
+    if costly:   # stand down: flat is the target, so a position still open leaves by the normal exit below
+        want = 0
+        if not st.get("stood_down"):   # once a session
+            st["stood_down"] = True
+            notify(f"[MOMENTUM] Day trading stands down: {costly}. At that cost the backtest has no edge left. "
+                   f"Swing is not affected. Find the cause (report.py), then set SLIPPAGE_SINCE in config.py to "
+                   f"today's date and restart to measure afresh.")
     goal = want * st["shares"]
     db.log("decisions", symbol=key(sym), action=f"TARGET {goal:+d}", price=price,
            detail=f"momentum {now:%H:%M} upper={upper:.2f} lower={lower:.2f} vwap={vwap:.2f} sigma={sig:.4%} "
                   f"open={o:.2f} prev={st['prev']:.2f} held={held:g}")
-    where = (f"above the upper band ${upper:,.2f} and VWAP ${vwap:,.2f}" if want > 0 else
+    where = (f"standing down, {costly}" if costly else
+             f"above the upper band ${upper:,.2f} and VWAP ${vwap:,.2f}" if want > 0 else
              f"below the lower band ${lower:,.2f} and VWAP ${vwap:,.2f}" if want < 0 else
              f"inside the noise area (${lower:,.2f}-${upper:,.2f}) or on the wrong side of VWAP ${vwap:,.2f}")
     if goal == held:
         st["done"].add(m)
-        print(f"-> {sym}: momentum {now:%H:%M} ${price:,.2f} {where}: hold {held:g}")
+        log.info(f"-> {sym}: momentum {now:%H:%M} ${price:,.2f} {where}: hold {held:g}")
+        ensure_momentum_stop(sym)
         return
-    done = momentum_trade(sym, held, goal, price, now.date())   # raises on a failure: retried while still due
+    done = momentum_trade(sym, held, goal, price, now.date(), m)   # raises on a failure: retried while still due
     st["done"].add(m)
     label = f"long {goal}" if goal > 0 else f"short {-goal}" if goal < 0 else "flat"
     notify(f"[MOMENTUM] {now:%H:%M} {sym} ${price:,.2f}: {where} -> {label} ({', '.join(done)})")
@@ -780,13 +1045,16 @@ def momentum_cycle(ctx):
 def open_orders(symbol: str | None = None):
     """Filtered here rather than by the API, so 'BTC/USD' and 'BTCUSD' both match."""
     orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
-    return [o for o in orders if symbol is None or key(o.symbol) == key(symbol)]
+    return [o for o in orders if symbol is None or key(o.symbol or "") == key(symbol)]
 
 
 def place_stop(symbol: str, qty: float, stop_price: float, side: OrderSide = OrderSide.SELL,
                client_id: str | None = None):
     """Protective stop: SELL for a long, BUY for a short. Crypto only supports stop-limit, so its limit sits
     CRYPTO_STOP_LIMIT_GAP below."""
+    if state["kill"] == "halt":   # the position is being closed: a stop arriving after that would open a new one
+        raise RuntimeError(f"halted: stop for {symbol} not placed")
+    req: StopLimitOrderRequest | StopOrderRequest
     if is_crypto(symbol):
         limit = strategy.round_to_increment(stop_price * (1 - config.CRYPTO_STOP_LIMIT_GAP), 0.01)
         req = StopLimitOrderRequest(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC,
@@ -794,7 +1062,7 @@ def place_stop(symbol: str, qty: float, stop_price: float, side: OrderSide = Ord
     else:
         req = StopOrderRequest(symbol=symbol, qty=qty, side=side, time_in_force=TimeInForce.GTC,
                                stop_price=stop_price, client_order_id=client_id)
-    return trading_client.submit_order(req)
+    return send_order(req)
 
 
 def protective_stop(orders):
@@ -806,9 +1074,14 @@ def protective_stop(orders):
 def cancel_and_wait(symbol: str, orders, seconds: float = 5) -> bool:
     """Cancel `orders` and wait until Alpaca has released them: cancels are asynchronous, and until then the old
     orders still reserve the shares, so a replacement or a close can be rejected. True if all are gone."""
-    ids = {str(o.id) for o in orders}
     for o in orders:
         trading_client.cancel_order_by_id(o.id)
+    return orders_released(symbol, orders, seconds)
+
+
+def orders_released(symbol: str, orders, seconds: float) -> bool:
+    """Wait up to `seconds` until none of `orders` is open at Alpaca any more. True if all are gone."""
+    ids = {str(o.id) for o in orders}
     for _ in range(int(seconds / 0.5)):
         if not ids & {str(o.id) for o in open_orders(symbol)}:
             return True
@@ -821,17 +1094,27 @@ def flatten(symbol: str):
     If the close fails, put a stop back so the position is never left unprotected."""
     orders = open_orders(symbol)
     stop_side, stop_price = protective_stop(orders)
-    cancel_and_wait(symbol, orders)  # if one lingers, close_position fails below and the stop is restored
+    side, price = "close", None
+    with contextlib.suppress(Exception):   # for the slippage log only: a missing price never holds up a close
+        pos = trading_client.get_open_position(key(symbol))
+        side = "sell" if float(pos.qty) > 0 else "buy"
+        price = float(pos.current_price) if pos.current_price else None
+    # At the opening bell a cancel can take longer than 5s; until it lands the stop still holds the shares and Alpaca
+    # refuses the close ("held_for_orders"), and by then the price may be past the stop so it cannot go back either.
+    if not cancel_and_wait(symbol, orders):
+        orders_released(symbol, orders, 30)   # if one still lingers, close_position fails below and the stop is restored
     try:
-        trading_client.close_position(key(symbol))
+        order = trading_client.close_position(key(symbol))
     except Exception as e:
         if position_gone(symbol):  # its own stop/target filled moments ago: nothing to protect
             db.log("orders", symbol=key(symbol), side="sell", note="close skipped: already closed")
-            print(f"   {symbol} was already closed")
+            log.info(f"   {symbol} was already closed")
             return
         restore_stop(symbol, stop_price, e, stop_side or OrderSide.SELL)
         raise
-    db.log("orders", symbol=key(symbol), side="close", note="close position")
+    mom = config.STRATEGY == "momentum" and key(symbol) == key(config.MOMENTUM_SYMBOL)
+    db.log("orders", symbol=key(symbol), side=side, limit_price=price, order_id=str(order.id),
+           note="close position" + (" (momentum)" if mom else ""))
     notify(f"[EXIT] Closing {symbol}")
 
 
@@ -900,7 +1183,7 @@ def wait_for_order(order_id, seconds: float = 10) -> float:
     if order.status not in done:
         try:
             trading_client.cancel_order_by_id(order_id)
-        except Exception:
+        except Exception:  # noqa: S110
             pass  # it may have just filled; the re-read below tells us
         time.sleep(1)
         order = trading_client.get_order_by_id(order_id)
@@ -924,8 +1207,9 @@ def cancel_stale_entries(orders, now: datetime) -> list:
     """Cancel entry orders unfilled after ENTRY_TIMEOUT_MIN. Returns the entries still pending."""
     pending = []
     for o in orders:
-        if o.side != OrderSide.BUY:
-            continue
+        if o.side != OrderSide.BUY or (getattr(o, "stop_price", None) and not is_orb(o)):
+            continue   # sells aren't entries, and neither is a short's protective stop (a BUY stop; only ORB enters
+            # on stop orders), whichever path placed it: the hard stop, or flatten() putting one back
         if is_orb(o):          # ORB entries wait for their trigger all day; the EOD close-out cancels them
             pending.append(o)
             continue
@@ -934,7 +1218,7 @@ def cancel_stale_entries(orders, now: datetime) -> list:
             trading_client.cancel_order_by_id(o.id)
             db.log("orders", symbol=key(o.symbol), side="buy", order_id=str(o.id), note="cancel stale entry")
             refund_unfilled_risk(o)
-            print(f"   Cancelled stale entry for {o.symbol}")
+            log.info(f"   Cancelled stale entry for {o.symbol}")
         else:
             pending.append(o)
     return pending
@@ -1043,10 +1327,10 @@ def commit_risk(symbol, order_id, qty, risk_usd, ctx):
 def enter_stock(symbol, qty, ask, row, ctx) -> str:
     stop, tp = strategy.bracket_prices(ask, row.atr_14)
     limit = round(ask, 2)
-    order = trading_client.submit_order(LimitOrderRequest(
+    order = submit_entry(LimitOrderRequest(
         symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.GTC,
         limit_price=limit, order_class=OrderClass.BRACKET,
-        take_profit=TakeProfitRequest(limit_price=tp), stop_loss=StopLossRequest(stop_price=stop)))
+        take_profit=TakeProfitRequest(limit_price=tp), stop_loss=StopLossRequest(stop_price=stop)), limit)
     db.log("orders", symbol=symbol, side="buy", qty=qty, limit_price=limit,
            stop_price=stop, take_profit=tp, order_id=str(order.id), note="entry: bracket")
     commit_risk(symbol, order.id, qty, qty * (limit - stop), ctx)
@@ -1059,8 +1343,8 @@ def enter_stock(symbol, qty, ask, row, ctx) -> str:
 def enter_crypto(symbol, qty, ask, row, ctx) -> str:
     """Immediate-or-cancel limit at the ask (no stale orders), then a stop as soon as it fills."""
     limit = strategy.round_to_increment(ask, 0.01, up=True)
-    order = trading_client.submit_order(LimitOrderRequest(
-        symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.IOC, limit_price=limit))
+    order = submit_entry(LimitOrderRequest(
+        symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.IOC, limit_price=limit), limit)
     db.log("orders", symbol=key(symbol), side="buy", qty=qty, limit_price=limit,
            order_id=str(order.id), note="entry: crypto ioc")
     filled = wait_for_order(order.id)
@@ -1077,8 +1361,8 @@ def enter_crypto(symbol, qty, ask, row, ctx) -> str:
 
 # ---------- main cycle ----------
 
-state = {"loss_alert_day": None, "flatten_day": None, "flatten_time": None,
-         "summary_day": None, "last_error": None, "news_down": False, "symbol_errors": {},
+state: dict[str, Any] = {"kill": None, "halted": False, "loss_alert_day": None, "flatten_day": None, "flatten_time": None,
+         "summary_day": None, "last_error": None, "last_error_at": 0.0, "news_down": False, "symbol_errors": {},
          "scan_day": None, "scanned": []}
 
 
@@ -1086,7 +1370,7 @@ def scan_symbol(symbol, df, spy_up, ctx):
     if df is None or len(df) < 21:
         return
     if not strategy.bar_is_fresh(df.index[-1], ctx["now"]):
-        print(f"-> {symbol}: latest bar {df.index[-1].astimezone():%m-%d %H:%M} is stale, skipping")
+        log.info(f"-> {symbol}: latest bar {df.index[-1].astimezone():%m-%d %H:%M} is stale, skipping")
         return
     crypto = is_crypto(symbol)
     prev, row = df.iloc[-2], df.iloc[-1]
@@ -1113,22 +1397,24 @@ def scan_symbol(symbol, df, spy_up, ctx):
     detail = f"rsi={row.rsi_14:.1f} sma5={row.sma_5:.2f} sma20={row.sma_20:.2f} " \
              f"vwap={row.vwap:.2f} relvol={row.rel_volume:.2f} regime_ok={regime_ok} {result}"
     db.log("decisions", symbol=key(symbol), action=action, price=float(row.close), detail=detail)
-    print(f"-> {symbol}: {action} | {detail}")
+    log.info(f"-> {symbol}: {action} | {detail}")
 
 
 def run_trading_cycle(clock, stocks: bool):
     now = clock.timestamp
     minutes_to_close = (clock.next_close - now).total_seconds() / 60
     what = f"stocks ({minutes_to_close:.0f} min to close)" if stocks else "stocks closed"
-    print(f"\n[{now.astimezone():%Y-%m-%d %H:%M:%S}] Scan: {what}"
+    log.info(f"\n[{now.astimezone():%Y-%m-%d %H:%M:%S}] Scan: {what}"
           + (f", crypto {', '.join(crypto_symbols())}" if crypto_symbols() else ""))
     if llm_in_use() and state["news_down"]:
         check_ollama()  # sends the recovery alert once Ollama is back
 
     account = trading_client.get_account()
-    equity, last_equity = float(account.equity), float(account.last_equity)
-    loss_hit = equity <= last_equity * (1 - config.DAILY_LOSS_PCT)
-    if loss_hit and state["loss_alert_day"] != now.date():
+    equity, last_equity = float(account.equity or 0), float(account.last_equity or 0)
+    if not (equity > 0 and last_equity > 0):   # swing and momentum size on it: zero would mean "sell everything"
+        raise RuntimeError(f"account reads equity ${equity:,.2f}, yesterday ${last_equity:,.2f}: not acting on it")
+    loss_hit = bool(state["kill"]) or equity <= last_equity * (1 - config.DAILY_LOSS_PCT)
+    if loss_hit and not state["kill"] and state["loss_alert_day"] != now.date():
         state["loss_alert_day"] = now.date()
         exempt = [n for n, on in (("swing", config.SWING), ("momentum", config.STRATEGY == "momentum")) if on]
         notify(f"[RISK] Daily loss limit hit (equity ${equity:,.2f} vs ${last_equity:,.2f}). No new ORB, SMA/RSI or "
@@ -1145,11 +1431,11 @@ def run_trading_cycle(clock, stocks: bool):
         "risk_today": risk_today, "entries_today": entries_today,
         "positions": positions, "swing_held": set(all_positions) & keep,
         "pending_symbols": {key(o.symbol) for o in pending},
-        "exposure": sum(abs(float(p.market_value)) for p in positions.values())
+        "exposure": sum((abs(float(p.market_value or 0)) for p in positions.values()), 0.0)
                     + sum(float(o.qty) * float(o.limit_price or 0) for o in pending),
     }
 
-    jobs = []  # (symbol, bars, spy_up)
+    jobs: list[tuple[str, Any, bool | None]] = []  # (symbol, bars, spy_up)
     if stocks and config.STRATEGY == "orb":
         orb_cycle(ctx)
     elif stocks and config.STRATEGY == "sma_rsi":
@@ -1160,7 +1446,7 @@ def run_trading_cycle(clock, stocks: bool):
         bars = fetch_stock_bars(sorted(set(watch) | {config.REGIME_SYMBOL}), now)
         spy = bars.get(config.REGIME_SYMBOL)
         if spy is None or spy.empty or not strategy.bar_is_fresh(spy.index[-1], now):
-            print("   No fresh SPY bar yet (e.g. first minutes after the open), skipping stocks this scan.")
+            log.info("   No fresh SPY bar yet (e.g. first minutes after the open), skipping stocks this scan.")
         else:
             spy_up = strategy.regime_up(spy.iloc[-1])
             jobs += [(s, bars.get(s), spy_up) for s in watch]
@@ -1168,9 +1454,9 @@ def run_trading_cycle(clock, stocks: bool):
         cbars = fetch_crypto_bars(crypto_symbols(), now)
         jobs += [(s, cbars.get(s), None) for s in crypto_symbols()]
 
-    for symbol, df, spy_up in jobs:
+    for symbol, df, regime in jobs:
         try:
-            scan_symbol(symbol, df, spy_up, ctx)
+            scan_symbol(symbol, df, regime, ctx)
             state["symbol_errors"].pop(symbol, None)
         except Exception as e:
             report_symbol_error(symbol, e)
@@ -1191,37 +1477,69 @@ def report_symbol_error(symbol: str, error: Exception):
     """Alert once per distinct error per symbol, not every scan. Cleared after a clean scan."""
     msg = f"   Error on {symbol}: {type(error).__name__}: {error}"
     if state["symbol_errors"].get(symbol) == msg:
-        print(msg)
+        log.info(msg)
         return
     state["symbol_errors"][symbol] = msg
     notify(msg)
 
 
-def flatten_all_once(now):
-    """End-of-day close-out of intraday STOCK positions. Crypto and the swing ETFs are held overnight.
-    Marked done only after every close works."""
-    if state["flatten_day"] == now.date():
-        return
+def close_intraday() -> list:
+    """Cancel pending stock entries and close every intraday STOCK position. Crypto and the swing ETFs are kept.
+    Returns the symbols closed; raises if a close failed."""
     keep = swing_symbols()
+    positions = [p for p in trading_client.get_all_positions()
+                 if p.asset_class != AssetClass.CRYPTO and key(p.symbol) not in keep]
+    held = {key(p.symbol) for p in positions}
     for o in open_orders():
-        if (o.asset_class != AssetClass.CRYPTO and key(o.symbol) not in keep
-                and (o.side == OrderSide.BUY or is_orb(o))):
+        if o.asset_class == AssetClass.CRYPTO or key(o.symbol) in keep:
+            continue
+        # a held momentum position's hard stop stays until flatten() below takes it (and can put it back if the
+        # close fails); one with no position left would open a new position when hit, so it goes like an entry
+        guarding = is_mom(o) and getattr(o, "stop_price", None) and key(o.symbol) in held
+        if (o.side == OrderSide.BUY or is_orb(o) or is_mom(o)) and not guarding:
             trading_client.cancel_order_by_id(o.id)  # pending stock entries (ORB shorts are sells)
             refund_unfilled_risk(o)  # crypto keeps trading tonight on the same daily budget
     failed, closed = [], []
-    for p in trading_client.get_all_positions():
-        if p.asset_class == AssetClass.CRYPTO or key(p.symbol) in keep:
-            continue
+    for p in positions:
         try:
             flatten(p.symbol)
             closed.append(p.symbol)
         except Exception:
             failed.append(p.symbol)  # flatten() already alerted and re-placed the stop
     if failed:
-        raise RuntimeError(f"EOD close failed for {', '.join(failed)}")
+        raise RuntimeError(f"close failed for {', '.join(failed)}")
+    return closed
+
+
+def warn_left_open():
+    """At stop: alert any day-trading position the bot leaves behind (it was stopped before the close-out). Its only
+    guard is the GTC hard stop, and Alpaca works stop orders in regular hours only, so a gap at the open fills past
+    it. Swing and crypto are meant to be held. Never raises: it must not keep the bot from stopping."""
+    try:
+        keep = swing_symbols()
+        left = [f"{float(p.qty):g} {p.symbol}" for p in trading_client.get_all_positions()
+                if key(p.symbol) not in keep and p.asset_class != AssetClass.CRYPTO]
+    except Exception as e:
+        notify(f"[!] Could not check for open day-trading positions at stop ({type(e).__name__}: {e}). Check Alpaca.")
+        return
+    if left:
+        notify(f"[!] Stopped with day-trading positions still open: {', '.join(left)}. They are held overnight with "
+               f"only their hard stop, which does not trade outside regular hours: an overnight gap fills past it. "
+               f"Start the bot before 10:00 ET to close them, or close them on alpaca.markets.")
+
+
+def flatten_all_once(now):
+    """End-of-day close-out, once a day. Marked done only after every close works."""
+    if state["flatten_day"] == now.date():
+        return
+    closed = close_intraday()
     state["flatten_day"], state["flatten_time"] = now.date(), now
     msg = f"[EOD] Closed {', '.join(closed)} before the close." if closed else "[EOD] No intraday stock positions to close."
-    (notify if closed else print)(msg)
+    (notify if closed else log.info)(msg)
+    if config.SWING and state.get("swing_day") != et(now).date():
+        notify(f"[SWING] No swing decision was completed today: the bot has to be running, with fresh prices, from "
+               f"{config.SWING_RUN_MINUTES_BEFORE_CLOSE} to {config.FLATTEN_MINUTES_BEFORE_CLOSE} minutes before the "
+               f"close. Positions stay as they are until tomorrow's decision.")
 
 
 def maybe_send_daily_summary(now):
@@ -1257,11 +1575,21 @@ def maybe_send_daily_summary(now):
                          f"(unrealized ${float(p.unrealized_pl):+,.2f})")
     if llm_in_use():
         lines.append(f"Qwen vetoes: {vetoes}" + (" | News check is DOWN" if state["news_down"] else ""))
+    # the number the day-trading edge depends on: how much worse the last 20 orders filled than they were decided
+    slips = day_trading_slippage()[-20:]
+    if slips:
+        over = sum(slips) / len(slips) > config.MAX_SLIPPAGE_BPS
+        lines.append(metrics.slippage_line("Day-trading slippage", slips) + (
+            f". [!] ABOVE {config.MAX_SLIPPAGE_BPS:g} bps: the backtest assumes ~0.1 and has no edge left at ~2.7. "
+            f"Run report.py before trading on." if over else ""))
     state["summary_day"] = today
     notify("\n".join(lines))
 
 
 def key_pressed() -> bool:
+    """'q' or 's' in the console, or STOP_FILE (the dashboard's Stop button: a bot started there has no console)."""
+    if config.STOP_FILE.exists():
+        return True
     while msvcrt.kbhit():
         if msvcrt.getch().decode("utf-8", errors="ignore").lower() in ("q", "s"):
             return True
@@ -1284,8 +1612,40 @@ def seconds_until_next_bar() -> float:
 
 
 def check_config():
+    if os.getenv("ALPACA_PAPER", "true").strip().lower() not in ("true", "1", "yes"):
+        raise SystemExit("ALPACA_PAPER is not true in .env, but this code only trades the paper account (paper=True is "
+                         "fixed in bot.py). Going live is a deliberate code change, not a setting: see the go-live "
+                         "conditions in INVESTOR_AUDIT.md.")
+    base_url = os.getenv("ALPACA_BASE_URL", "").strip().rstrip("/")
+    if base_url and base_url != "https://paper-api.alpaca.markets":
+        raise SystemExit(f"ALPACA_BASE_URL in .env is {base_url}, but this code only trades the paper account "
+                         f"(https://paper-api.alpaca.markets). Going live is a code change, not a setting.")
     if config.STRATEGY not in ("none", "orb", "sma_rsi", "momentum"):
         raise SystemExit(f"config.STRATEGY must be 'none', 'orb', 'sma_rsi' or 'momentum', not {config.STRATEGY!r}")
+    # a slip in one of these would switch a protection off without a word: a daily kill at "3" never fires
+    for name, most in (("KILL_DAILY_LOSS_PCT", 0.2), ("KILL_DRAWDOWN_PCT", 0.5), ("MAX_GROSS_EXPOSURE", 4.0),
+                       ("MOMENTUM_SIZE", 4.0)):
+        if not 0 < getattr(config, name) <= most:   # also refuses NaN
+            raise SystemExit(f"config.{name} is {getattr(config, name)!r}: it must be above 0 and at most {most:g} "
+                             f"(a fraction: 3% is written 0.03)")
+    if not 0 <= config.MOMENTUM_STOP_PCT <= 0.2:   # beyond that the stop price is one Alpaca refuses: no stop at all
+        raise SystemExit(f"config.MOMENTUM_STOP_PCT is {config.MOMENTUM_STOP_PCT!r}: it must be 0 (no hard stop) or "
+                         f"a fraction up to 0.2 (3% is written 0.03)")
+    counts = (config.SLIPPAGE_STOP_ORDERS, config.SLIPPAGE_STOP_WINDOW)   # used as a slice: 40.0 would raise at
+    if not (config.SLIPPAGE_STOP_BPS >= 0 and all(isinstance(c, int) for c in counts)   # every decision
+            and 2 <= counts[0] <= counts[1]):
+        raise SystemExit("config.SLIPPAGE_STOP_BPS must be 0 (never stand down) or more, and "
+                         "config.SLIPPAGE_STOP_ORDERS a whole number from 2 up to config.SLIPPAGE_STOP_WINDOW")
+    try:
+        date.fromisoformat(config.SLIPPAGE_SINCE or "2000-01-01")
+    except ValueError:   # it is compared with ISO timestamps as text: "12/01/2026" would count the wrong orders
+        raise SystemExit(f'config.SLIPPAGE_SINCE is {config.SLIPPAGE_SINCE!r}: write a date as "2026-12-01", or ""'
+                         ) from None
+    swing_weight = config.SWING_TREND_WEIGHT + config.SWING_DIP_WEIGHT if config.SWING else 0
+    if config.STRATEGY == "momentum" and config.MOMENTUM_SIZE + swing_weight > config.MAX_GROSS_EXPOSURE:
+        raise SystemExit(f"config.MOMENTUM_SIZE ({config.MOMENTUM_SIZE:g}) plus the swing weights ({swing_weight:g}) "
+                         f"is over config.MAX_GROSS_EXPOSURE ({config.MAX_GROSS_EXPOSURE:g}): every day-trading "
+                         f"entry would be refused")
     if config.STRATEGY == "momentum" and config.MOMENTUM_SYMBOL in swing_symbols():
         raise SystemExit(f"{config.MOMENTUM_SYMBOL} is both MOMENTUM_SYMBOL and a swing symbol: an account holds one "
                          f"position per symbol, so take it out of SWING_DIP_SYMBOLS / SWING_TREND_SYMBOL")
@@ -1293,6 +1653,22 @@ def check_config():
         raise SystemExit("SWING_TREND_WEIGHT + SWING_DIP_WEIGHT is over 1: the swing rules would need margin")
     if config.SWING and config.SWING_RUN_MINUTES_BEFORE_CLOSE <= config.FLATTEN_MINUTES_BEFORE_CLOSE:
         raise SystemExit("SWING_RUN_MINUTES_BEFORE_CLOSE must be more than FLATTEN_MINUTES_BEFORE_CLOSE")
+
+
+def single_instance():
+    """Refuse to start while another copy runs from this folder (a scheduled restart on top of a start by hand):
+    two bots on one account would cancel each other's stops and close each other's positions. Returns the locked
+    file; Windows frees the lock when the process ends, however it ends.
+    shortcut: per folder, not per Alpaca account. A second copy of the folder with the same keys is not seen."""
+    lock = open(config.LOCK_PATH, "a")   # stays open for the life of the process
+    try:
+        lock.seek(0)   # every copy locks the same byte, whatever the file holds
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        lock.close()
+        raise SystemExit(f"Another copy of the bot is already running from this folder ({config.LOCK_PATH.name} is "
+                         f"locked). Stop that one first.") from None
+    return lock
 
 
 def startup_banner() -> str:
@@ -1311,14 +1687,120 @@ def startup_banner() -> str:
     return f"=== Bot started (paper): {'; '.join(parts) or 'nothing enabled in config.py'} === Press 'q' or 's' to stop."
 
 
-def main():
-    check_config()
-    db.init()
+def loop_once():
+    """One pass of the main loop. Anything it raises is alerted by main() and retried in 60s."""
+    clock = trading_client.get_clock()
+    now = clock.timestamp
+    kill = state["kill"] = kill_switch(now)   # first: if it raises, the last known switch stays on
+    if kill == "halt":
+        halt_account()
+        log.info(f"HALTED: nothing trades until {config.HALT_FILE} is deleted.")
+        return
+    if state["halted"]:
+        state["halted"] = False
+        notify("[HALT] lifted: the HALT file is gone, trading again.")
+    stocks = clock.is_open
+    closing = (clock.next_close - now).total_seconds() / 60 <= config.FLATTEN_MINUTES_BEFORE_CLOSE
+    if stocks and kill:   # daily kill: intraday positions go now, and on any later loop that finds one (an entry
+        closed = close_intraday()   # that filled while its cancel was on the way). Swing exits still run below
+        if closed:
+            notify(f"[KILL] Closed {', '.join(closed)}.")
+    if stocks and closing:
+        flatten_all_once(now)  # raises on failure -> retried in 60s
+        stocks = False
+    maybe_send_daily_summary(now)
+    orb_maybe_prepare(clock)  # once a day before the open; raises on failure -> retried in 60s
+
+    if stocks or crypto_symbols():
+        run_trading_cycle(clock, stocks)
+    if not clock.is_open:
+        log.info(f"Stock market closed. Next open {clock.next_open.astimezone():%Y-%m-%d %H:%M}.")
+
+
+def setup_logging():
+    """The console as before, plus bot.log (rotating, time-stamped): the console is gone when the window closes."""
+    file = RotatingFileHandler(config.LOG_PATH, maxBytes=5_000_000, backupCount=5, encoding="utf-8")
+    file.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    log.setLevel(logging.INFO)
+    log.handlers = [logging.StreamHandler(sys.stdout), file]
+    log.propagate = False
+    logging.getLogger("alpaca").addHandler(file)   # the SDK's own warnings: the fill stream reconnecting, say
+    logging.getLogger("alpaca").addFilter(_Scrub())
+
+
+def start_stream():
+    """The fill stream (a websocket) on its own thread: it writes fills to trades.db and alerts them."""
     stream = TradingStream(API_KEY, SECRET_KEY, paper=True)
     stream.subscribe_trade_updates(on_trade_update)
-    threading.Thread(target=stream.run, daemon=True).start()
+    thread = threading.Thread(target=stream.run, daemon=True)
+    thread.start()
+    return stream, thread
+
+
+def heartbeat():
+    """Dead man's switch: ping HEARTBEAT_URL (.env; e.g. a healthchecks.io check) after each pass that worked. That
+    service alerts when the pings stop, which is the only way to hear about a dead PC, process or network: the bot
+    can't report its own death. A failed ping never disturbs trading."""
+    url = os.getenv("HEARTBEAT_URL")
+    if not url:
+        return
+    try:
+        requests.get(url, timeout=(5, 10), allow_redirects=False)
+    except requests.RequestException as e:
+        log.info(f"   (heartbeat failed: {type(e).__name__})")  # str(e) would print the URL, which is the secret
+
+
+def report_loop_error(err: Exception):
+    """Alert a main-loop error when it is new, and again at most every ERROR_REALERT_MIN while it lasts or keeps
+    coming back (a good pass in between doesn't make it new again). The traceback goes to the log, once."""
+    msg = f"[!] {type(err).__name__}: {err}"
+    new = msg != state["last_error"]
+    if new or time.monotonic() - state["last_error_at"] >= config.ERROR_REALERT_MIN * 60:
+        if new:
+            log.info("".join(traceback.format_exception(err)).rstrip())
+        notify(msg + (" (retrying every 60s)" if new else " (again; retrying every 60s)"))
+        state["last_error"], state["last_error_at"] = msg, time.monotonic()
+
+
+def reconcile_fills(now):
+    """The fill stream reconnects by itself and says nothing while it is down, so fills can be missing from
+    trades.db with the stream thread looking alive. Each pass: for every closed order sent in the last week (a
+    hard stop can fill days after it was sent), what Alpaca says was filled beyond what trades.db holds is logged,
+    at the time it filled and at the price that makes the order's average right. Orders filled in the last 2
+    minutes are left to the stream."""
+    orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500,
+                                                        after=now - timedelta(days=7)))
+    logged = db.filled_by_order((now - timedelta(days=9)).astimezone(timezone.utc).isoformat())
+    added = 0
+    for o in orders:
+        filled = float(o.filled_qty or 0)
+        if filled <= 0 or o.filled_at is None or now - o.filled_at < timedelta(minutes=2):
+            continue
+        have_qty, have_value = logged.get(str(o.id), (0.0, 0.0))
+        missing = filled - have_qty
+        if missing > 1e-9:
+            db.log("fills", ts=o.filled_at.astimezone(timezone.utc).isoformat(),   # in order with the other fills
+                   symbol=key(o.symbol), side=getattr(o.side, "value", o.side), qty=missing,
+                   price=(filled * float(o.filled_avg_price) - have_value) / missing, order_id=str(o.id),
+                   event="reconciled", client_id=o.client_order_id or "")
+            added += 1
+    if added:
+        notify(f"[!] {added} fill(s) were missing from trades.db (the fill stream was down or the bot was off); "
+               f"added from Alpaca's order records.")
+
+
+def main():
+    setup_logging()
+    check_config()
+    lock = single_instance()
+    config.STOP_FILE.unlink(missing_ok=True)   # a stop asked of an earlier run; after the lock, so a copy that
+    db.init()                                  # refuses to start doesn't swallow a stop meant for the running one
+    stream, thread = start_stream()
 
     notify(startup_banner())
+    if not os.getenv("HEARTBEAT_URL"):
+        notify("[!] No HEARTBEAT_URL in .env: if this PC, the bot or the network goes down, nothing will tell you, "
+               "and the kill switches and the close-out only work while the bot runs. See README, 'Heartbeat'.")
     if llm_in_use():
         check_ollama()
     if config.STRATEGY == "sma_rsi" and config.USE_EARNINGS_CHECK and not earnings_check_on():
@@ -1328,35 +1810,37 @@ def main():
         try:
             if key_pressed():
                 break
-            clock = trading_client.get_clock()
-            now = clock.timestamp
-            stocks = clock.is_open
-            if stocks and (clock.next_close - now).total_seconds() / 60 <= config.FLATTEN_MINUTES_BEFORE_CLOSE:
-                flatten_all_once(now)  # raises on failure -> retried in 60s
-                stocks = False
-            maybe_send_daily_summary(now)
-            orb_maybe_prepare(clock)  # once a day before the open; raises on failure -> retried in 60s
-
-            if stocks or crypto_symbols():
-                run_trading_cycle(clock, stocks)
-            if not clock.is_open:
-                print(f"Stock market closed. Next open {clock.next_open.astimezone():%Y-%m-%d %H:%M}.")
-            state["last_error"] = None
+            if not thread.is_alive():   # rare: the SDK reconnects inside the thread. reconcile_fills() covers gaps
+                notify("[!] The fill stream thread died; restarting it.")
+                try:
+                    stream, thread = start_stream()
+                except Exception as e:   # fills are a log, not a trading input: never hold the loop up for them
+                    notify(f"[!] The fill stream could not be restarted ({type(e).__name__}: {e}).")
+            loop_once()
+            try:   # the fill log is not a trading input: its failure is alerted, and the heartbeat still says "alive"
+                reconcile_fills(datetime.now(timezone.utc))
+                state["symbol_errors"].pop("fill reconciliation", None)
+            except Exception as e:
+                report_symbol_error("fill reconciliation", e)
+            heartbeat()
             if sleep_with_key_listener(seconds_until_next_bar()):
                 break
 
         except KeyboardInterrupt:
             break
         except Exception as err:
-            msg = f"[!] {type(err).__name__}: {err}"
-            if msg != state["last_error"]:  # don't spam the same alert every minute
-                notify(msg + " (retrying every 60s)")
-                state["last_error"] = msg
+            try:
+                report_loop_error(err)
+            except Exception:   # an alert that can't be sent must not be what ends the trading loop
+                log.exception("could not report a loop error")
             if sleep_with_key_listener(60):
                 break
 
     stream.stop()
+    warn_left_open()
     notify("=== Bot stopped ===")
+    config.STOP_FILE.unlink(missing_ok=True)
+    lock.close()
 
 
 if __name__ == "__main__":

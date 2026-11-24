@@ -51,18 +51,23 @@ The two parts complement each other: day trading is flat overnight and goes shor
 | `backtest.py` | `all` (default): the bot as configured. `swing`, `momentum`: each in detail. `intraday`: SMA/RSI + BTC |
 | `orb_report.py` | How ORB fills on paper: entry and stop slippage, realized R per trade |
 | `report.py` | Paper-account performance (win rate, Sharpe, max drawdown) |
-| `db.py` | SQLite log in `trades.db`: decisions, orders, fills |
+| `db.py` | SQLite log in `trades.db`: decisions, orders, fills, kill-switch state |
 | `test_*.py` | Unit tests; offline, partly on real AAPL bars in `fixtures/` |
+| `pyproject.toml`, `.github/` | Lint (`ruff check .`) and type (`mypy`) settings; the same checks plus the tests in CI. `pip install -r requirements-dev.txt` installs both |
+| `mutation_check.py` | Proof that the safety checks are tested: switches each kill switch, cap and stop rule off in a temporary copy and confirms a test fails (about 4 minutes) |
+| `INVESTOR_AUDIT.md` | Due-diligence audit of 2026-11-15: what was wrong, what was fixed, and the conditions for real money. Kept locally, not in the repository (git-ignored since 2026-11-16) |
 
 ## Setup
 
 ```
 pip install -r requirements.txt
-ollama pull qwen2.5:7b      # only needed for STRATEGY = "sma_rsi" or TRADE_CRYPTO
+ollama pull qwen3.5:4b      # only needed for STRATEGY = "sma_rsi" or TRADE_CRYPTO
 ```
 
-`.env`:
+`.env` (`.env.example` is a template):
 ```
+# optional: the Ollama model for the news veto (default qwen3.5:4b; asked with thinking off, kept loaded 15 minutes)
+QWEN_MODEL=qwen3.5:4b
 ALPACA_API_KEY=...
 ALPACA_SECRET_KEY=...
 # earnings calendar for sma_rsi (free key from alphavantage.co; without it the earnings check is off)
@@ -70,7 +75,41 @@ ALPHAVANTAGE_API_KEY=...
 # optional Telegram alerts (fills, errors, risk events, daily summary)
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=...
+# optional but strongly advised: dead-man heartbeat (see "Heartbeat" below)
+HEARTBEAT_URL=...
 ```
+
+Or let the dashboard write `.env` for you (next section). Risk overrides (`KILL_DAILY_LOSS_PCT`, `KILL_DRAWDOWN_PCT`,
+`MAX_GROSS_EXPOSURE`) are documented, commented out, at the end of `.env.example`; the defaults are in `config.py`.
+
+## Dashboard (no terminal window)
+
+1. Once: `pip install -r requirements.txt`, then double-click **`create_desktop_shortcut.bat`**. It puts a
+   **Qwen Trading Bot** shortcut on your Desktop (run it again if you move this folder).
+2. Double-click the shortcut. The dashboard starts in the background, with no console window, and opens
+   http://localhost:8501 in your browser. Double-clicking again only reopens the page: never a second server.
+   (Without the shortcut: double-click `launch_dashboard_silent.vbs`, or run `python -m streamlit run dashboard.py`.)
+3. First run: the **Local Setup & API Configuration** screen asks for your Alpaca keys (Paper Trading is the default),
+   the Ollama model and the optional Telegram / heartbeat settings. **Test Connection** checks Alpaca and Ollama
+   without saving; **Save Locally to .env** writes them into `.env` in this folder, keeping its other lines. The
+   same form is under **Settings / Keys** later; a key field left blank keeps the saved key.
+
+What it does and doesn't do:
+- **Start Bot** runs `bot.py` in the background with no window (off while it runs, without keys, or halted).
+  **Stop Bot** writes a `STOP` file: the bot finishes its current pass, exits and frees `bot.lock` (the `q` key does
+  the same in a console). **EMERGENCY HALT** (tick the box first) writes `HALT`: the running bot cancels every
+  order, closes every position and trades nothing until you delete `HALT`. If the bot is not running, a halt
+  closes nothing; the page says so.
+- Shows the account (equity, today's P&L, buying power, exposure against `MAX_GROSS_EXPOSURE`), the equity curve,
+  open positions with their stop orders, day-trading slippage against the 2.7 bps break-even, and `bot.log`.
+- It never imports `bot.py` and only sends GET requests to Alpaca: it cannot place, change or cancel an order.
+- Keys are written to `.env` only. They are never sent back to the browser and are blanked out of everything the page
+  shows. The server listens on this PC only, with Streamlit's usage statistics off (`.streamlit/config.toml`). A red
+  banner appears if git ever tracks `.env`.
+- **Live Trading** in the form writes the live URL, under a red warning, but `bot.py` stays paper-only and refuses to
+  start with it. Going live is a code change (see the go-live conditions in `INVESTOR_AUDIT.md`).
+- The dashboard server keeps running in the background after you close the browser tab. To stop it, end the
+  `python.exe` running streamlit in Task Manager, or sign out.
 
 ## Use, in this order
 
@@ -80,7 +119,42 @@ TELEGRAM_CHAT_ID=...
    and BTC rules. If a rule doesn't beat buy-and-hold after costs, don't trade it.
 3. `python bot.py` on paper. Press `q` to stop. It has to be running **from before 10:00 ET until 15:50 ET** on
    trading days (start it any time before 10:00).
-4. `python report.py --period 1M` to check results.
+4. `python report.py --period 1M` to check results. Its last lines are the ones that decide whether day trading
+   works live: **slippage**, how much worse orders filled than the price they were decided at. The backtest assumes
+   about 0.1 bps a side; its +10%/yr becomes +7.5% at 1 bps, +3% at 2 bps and nothing at about 2.7 bps. The daily
+   summary shows the average of the last 20 day-trading orders and warns above `MAX_SLIPPAGE_BPS` (1.5). Close-outs
+   are measured against the last price before they were sent, stop-outs against the stop price.
+   **Day trading stands down by itself** once its orders clearly fill more than `SLIPPAGE_STOP_BPS` (2.7) worse
+   than decided: over the latest 40 to 100 orders, the average is above 2.7 by more than two standard errors (one
+   order's figure is mostly noise). It then closes its position at the next check, opens nothing, and tells you
+   once a day. Swing carries on. It does not start again by itself: once you have found the cause, set
+   `SLIPPAGE_SINCE` in `config.py` to today's date and restart, and only orders from then on count.
+
+## Kill switches (the whole account, every strategy)
+
+Checked at the top of every loop, before anything trades. They are the only limits that apply to swing and day
+trading as well.
+
+| switch | fires when | what the bot does |
+|---|---|---|
+| daily loss | equity is `KILL_DAILY_LOSS_PCT` (3%) below yesterday's close | closes intraday stock positions at once, places nothing that adds risk until the next New York day. Swing exits still run. Stays on after a recovery or a restart (kept in `trades.db`) |
+| drawdown | equity is `KILL_DRAWDOWN_PCT` (20%) below its high-water mark (the worst backtested drawdown is -18.5%) | writes the file `HALT` next to `bot.py`, cancels every order, closes every position (swing included), places nothing |
+| manual | you create a file named `HALT` next to `bot.py` (`type nul > HALT`) | the same as the drawdown switch, within one loop (5 minutes at most) |
+
+To trade again after a halt, delete `HALT`. The drawdown is then measured from the equity on the day you delete it.
+
+A withdrawal lowers equity like a loss does, and a drawdown halt sells everything. To withdraw without that: stop
+the bot, withdraw, run `python -c "import db; db.put('peak_equity', 0)"` (the high-water mark starts again from the
+new equity), start the bot. A withdrawal of 3% or more can still fire the daily loss switch on the day Alpaca books
+it: a day-trading position open at that moment is closed and none is opened that day; swing positions stay.
+
+The bot refuses to start if a kill-switch, exposure, size or hard-stop setting is outside sane bounds (a daily kill
+written `3` instead of `0.03` would never fire), and while another copy is already running from this folder
+(`bot.lock`): two bots on one account would cancel each other's stops.
+Every order that adds risk goes through one function (`submit_entry` in `bot.py`), which refuses while a switch is on.
+It also refuses an entry that would take all positions, long and short, above `MAX_GROSS_EXPOSURE` (2.1) times
+equity: swing plus day trading is 2x by design, and Alpaca would lend up to 4x. A refused entry is alerted, not
+shrunk to fit.
 
 ## Day trading: intraday momentum (momentum.py), `STRATEGY = "momentum"`
 
@@ -97,11 +171,17 @@ TELEGRAM_CHAT_ID=...
 5. **15:50**: the close-out closes it. If the bot was off then, the position left over is closed the next morning
    if the bot is running before 10:00; otherwise the first check trades it to that check's target.
 
+- **Hard stop at Alpaca.** Every day-trading position has one stop order on Alpaca's servers, `MOMENTUM_STOP_PCT` (3%) from its
+  average entry price, good till cancelled. It is there for a crash between two decisions and for when the bot, the
+  PC or the network is down; it is re-checked on every 5-minute scan and cancelled before the bot trades the
+  position itself. After a stop-out the next check can re-enter. It is in the backtest too (checked on every
+  1-minute close) and moves the result by about -0.1%/yr; an overnight gap fills at the open, not at the stop.
 - **Missed checks are skipped.** If the bot isn't running at a check (within 5 minutes of it), nothing happens until
   the next one. Stale or missing data raises an alert and is retried every minute while the check is still due.
-- **Exempt from the daily loss limit and risk budget.** It wasn't backtested with them, and the loss limit would
+- **Exempt from the 2% daily loss limit and risk budget.** It wasn't backtested with them, and the loss limit would
   often block it on its best days (big trend days). Its risk is the size and the trailing stops (band and VWAP),
-  which are checked only at the decision times, as in the paper. Its worst day in the backtest was -3.6%.
+  which are checked only at the decision times, as in the paper. Its worst day in the backtest was -3.6%. The
+  account kill switches above do apply.
 - **QQQ belongs to it.** The swing rules don't trade QQQ, and the bot refuses to start if `MOMENTUM_SYMBOL` is also a
   swing symbol.
 - **Pattern day trading.** Under the old FINRA pattern-day-trader rule, an account under $25k couldn't day trade this
@@ -122,8 +202,8 @@ TELEGRAM_CHAT_ID=...
    these positions. If the bot is off at 15:45, nothing changes that day; the next run trades to the targets.
 
 The bot owns the swing ETFs: it buys and sells them to its targets, including shares you bought by hand, and the
-intraday rules and the scanner never trade them. The daily loss limit, daily risk budget and position caps don't
-apply; total swing exposure is at most 100% of equity (no margin overnight). Turning `SWING` off means the next
+intraday rules and the scanner never trade them. The 2% daily loss limit, daily risk budget and position caps don't
+apply (the account kill switches do); total swing exposure is at most 100% of equity (no margin overnight). Turning `SWING` off means the next
 15:50 close-out sells them.
 
 ## Stocks in play (ORB): off, `STRATEGY = "orb"`
@@ -189,8 +269,26 @@ Create a task that starts at logon (or before 9:30 ET on weekdays):
 - Settings tab: "If the task fails, restart every 5 minutes".
 
 Turn sleep off from 9:30 to 16:00 ET: the day-trading decisions, the swing decision and the 15:50 close-out all need
-the bot running. A day-trading position has no stop order on Alpaca's servers between decisions; if the PC sleeps
-through the close-out, it is held overnight and closed the next morning.
+the bot running. If the PC sleeps through the close-out, the day-trading position is held overnight with only its
+3% hard stop at Alpaca (which a gap at the open can jump), and closed the next morning. Swing positions have no
+stop at Alpaca, and the kill switches only work while the bot runs.
+
+## Heartbeat, log file, alerts
+
+- **Heartbeat.** The bot can't report its own death. Create a check at a dead-man service (healthchecks.io has a
+  free tier): period 5 minutes, grace 10 minutes, alerts to your phone. Put its ping URL in `.env` as
+  `HEARTBEAT_URL`. The bot pings it after every loop pass that worked (every 5 minutes, also while the market is
+  closed); when the PC sleeps, the process dies, the network drops or the loop keeps failing, the pings stop and
+  the service alerts you. Treat the URL as a secret: anyone who has it can keep the check green. Without it the
+  bot warns at startup, and the kill switches and the close-out silently stop working when the bot does.
+- **Log file.** Everything the console shows also goes to `bot.log` next to `bot.py`, time-stamped, rotating at
+  5 MB (5 old files kept). The traceback of a loop error is written once, when the error first appears.
+- **Alerts** (Telegram): fills, entries, kill switches, halts, errors. A loop error is alerted when it starts and
+  again at most every `ERROR_REALERT_MIN` (30) minutes while it lasts or keeps coming back. Secrets from `.env`
+  are blanked out of every message and log line.
+- **Fills.** The fill stream reconnects by itself and is silent while it is down. So on every pass the bot compares
+  Alpaca's closed orders of the last week with `trades.db` and adds the fills that are missing (it tells you when it
+  had to).
 
 ## Bitcoin (BTC/USD): off, `TRADE_CRYPTO = True`
 

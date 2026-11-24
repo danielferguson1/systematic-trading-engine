@@ -1,6 +1,21 @@
 """All tunable settings in one place. Shared by bot.py, backtest.py and report.py."""
+import math
+import os
 from pathlib import Path
+
 from alpaca.data.enums import DataFeed
+from dotenv import load_dotenv
+
+load_dotenv()   # here, not only in bot.py: config is imported before bot.py reads .env
+
+
+def env_float(name: str, default: float) -> float:
+    """A setting .env may override (blank or absent = the default here). Unreadable = NaN, which check_config() in
+    bot.py refuses: a typo must stop the bot, not quietly switch a protection off."""
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return math.nan
 
 # Swing (on by default): index ETFs held for days to months, decided once a day near the close (swing.py).
 # Backtest 2016-10 .. 2026-11 on daily bars, 2 bps/side, idle cash earning nothing: +9.0%/yr, worst drawdown -15%,
@@ -49,8 +64,24 @@ STOCK_COST_BPS = 2          # assumed spread + slippage per side (stocks are com
 CRYPTO_COST_BPS = 25        # Alpaca crypto taker fee per side (tier 1), before the spread
 MAX_COST_R = 0.25           # SMA/RSI and crypto: skip if the round trip costs more than 25% of the risk to the stop
 
+# Kill switches: the whole account, every strategy (swing and momentum included). Checked before anything trades.
+# These three may be overridden in .env (same names); check_config() in bot.py refuses values out of range.
+KILL_DAILY_LOSS_PCT = env_float("KILL_DAILY_LOSS_PCT", 0.03)
+                            # equity 3% below yesterday's close: intraday stock positions are closed at once and
+                            # nothing that adds risk is placed until the next New York day (swing exits still run)
+KILL_DRAWDOWN_PCT = env_float("KILL_DRAWDOWN_PCT", 0.20)
+                            # equity 20% below its high-water mark (the worst backtested drawdown is -18.5%): the bot
+                            # writes HALT_FILE, cancels every order, closes every position and places nothing
+MAX_GROSS_EXPOSURE = env_float("MAX_GROSS_EXPOSURE", 2.1)
+                            # no entry may take positions (long + short, at market value) above this x equity.
+                            # Swing (up to 1x) + day trading (1x) is 2x by design and as backtested; 0.1 is room
+                            # for the day's drift. Alpaca itself would lend up to 4x intraday
+HALT_FILE = Path(__file__).with_name("HALT")    # exists = halted. Create it by hand for an emergency stop; delete
+                                                # it to trade again (the drawdown is then measured from that day)
+
 # Execution
-MAX_SPREAD_PCT = 0.002      # skip entry if bid/ask spread > 0.2%
+HTTP_TIMEOUT = (5, 30)      # seconds to connect to Alpaca, seconds to wait for its reply (the SDK sets no timeout)
+MAX_SPREAD_PCT = 0.002     # skip entry if bid/ask spread > 0.2%
 ENTRY_TIMEOUT_MIN = 10      # cancel unfilled entry orders after this long
 NO_ENTRY_MINUTES_AFTER_OPEN = 15    # stocks: no entries 9:30-9:45 ET (opening noise; indicators are still
                                     # mostly yesterday's bars then)
@@ -64,8 +95,10 @@ CRYPTO_MIN_ORDER_USD = 10
 
 # Qwen news veto (code decides trades; the LLM can only block a BUY)
 USE_LLM_VETO = True
-OLLAMA_HOST = "http://localhost:11434"
-OLLAMA_MODEL = "qwen2.5:7b"
+OLLAMA_HOST = os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
+OLLAMA_MODEL = os.getenv("QWEN_MODEL", "qwen3.5:4b")    # set QWEN_MODEL in .env to change it
+OLLAMA_KEEP_ALIVE = "15m"   # Ollama keeps the model in memory this long after each answer (scans are 5 minutes
+                            # apart), so the next check does not wait for the model to load
 
 # Earnings calendar (Alpha Vantage, free key in .env as ALPHAVANTAGE_API_KEY; one request a day).
 # Stocks reporting today are skipped. Fails closed like the Qwen check: if the calendar can't be read,
@@ -101,7 +134,23 @@ MOMENTUM_SIZE = 1.0             # position = this x yesterday's equity / today's
                                 # 4x borrowed; 1x is tested above). Whole shares: short sales can't be fractional
 MOMENTUM_LOOKBACK = 14          # sessions averaged for the noise area (the paper's)
 MOMENTUM_CHECK_MINUTES = 30     # decide every 30 minutes from 10:00 (HH:00 and HH:30), the last one 15:30
-ORB_TOP = 20                    # stocks in play per day, by relative opening volume
+MOMENTUM_STOP_PCT = 0.03        # hard stop order at Alpaca, this far from the entry price: protects the position
+                                # between decisions and when the bot is down. 0 = none. Backtested: it moves the
+                                # result by -0.1%/yr at 3% (1% to 3% are all within 0.3%/yr of no stop), so the
+                                # distance is set by the loss it caps, not by the return. The backtest checks
+                                # 1-minute closes; the real order also triggers on a spike inside a minute
+MAX_SLIPPAGE_BPS = 1.5          # the daily summary warns when the last 20 day-trading orders filled this much worse
+                                # than the price they were decided at, on average. The backtest assumes ~0.1 bps
+                                # a side; at 1.5 its +10%/yr is about +5%, at ~2.7 nothing is left
+SLIPPAGE_STOP_BPS = 2.7         # day trading stands down (goes flat, opens nothing) once its orders clearly fill
+                                # this much worse than decided: the cost at which the backtest has nothing left.
+                                # "Clearly": the average is above it by more than two standard errors, because
+                                # one order's figure is mostly noise. 0 = never. Swing is not affected
+SLIPPAGE_STOP_ORDERS = 40       # ...judged on no fewer filled day-trading orders than this...
+SLIPPAGE_STOP_WINDOW = 100      # ...and on no more than the latest this many
+SLIPPAGE_SINCE = ""             # only orders from this date on (e.g. "2026-12-01") count. A stand-down lasts until
+                                # this is moved: set it to today once the cause is found, and restart
+ORB_TOP = 20                 # stocks in play per day, by relative opening volume
 ORB_SIDES = ("long", "short")   # long if the 9:30 bar closed up (buy stop above its high), short if down
 ORB_STOP_ATR = 0.10             # protective stop distance in 14-day daily ATRs (the paper's)
 ORB_RISK_PCT = 0.0025           # equity risked per trade at the stop, before the position cap
@@ -114,4 +163,10 @@ ORB_PREPARE_AT = 9 * 60         # minutes after midnight ET: build the day's uni
 ORB_PLACE_BY = 9 * 60 + 45      # entries go in after the 9:30 bar closes; skipped for the day after this
 ORB_WORKERS = 8                 # parallel data requests (Alpaca allows 200/min)
 
+ERROR_REALERT_MIN = 30          # a main-loop error that lasts is alerted again this often
+
 DB_PATH = Path(__file__).with_name("trades.db")
+LOG_PATH = Path(__file__).with_name("bot.log")   # everything the console shows, time-stamped; rotates at 5 MB
+LOCK_PATH = Path(__file__).with_name("bot.lock")    # locked while the bot runs: a second copy refuses to start
+STOP_FILE = Path(__file__).with_name("STOP")        # exists = stop after this pass (the dashboard's Stop button;
+                                                    # a bot with no console window has no 'q' key)

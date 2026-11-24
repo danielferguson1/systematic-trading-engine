@@ -1,0 +1,18 @@
+# Tool settings only (this is a folder of scripts, not a package). Used by `ruff check .` and `mypy`, locally and in CI.
+
+[tool.ruff]
+line-length = 120
+exclude = ["graphify-out"]
+
+[tool.ruff.lint]
+# F: real errors (undefined names, unused imports). E9: syntax. B: likely bugs. S110/S113: swallowed exceptions,
+# HTTP calls without a timeout.
+select = ["F", "E9", "B", "S110", "S113"]
+
+[tool.mypy]
+files = ["bot.py", "db.py", "config.py", "swing.py", "momentum.py", "strategy.py", "metrics.py", "orb.py",
+         "backtest.py", "report.py", "orb_report.py", "dashboard.py"]
+ignore_missing_imports = true
+# alpaca-py types every call as "Model | dict" (its raw-data mode), so each attribute of a returned order or
+# position is reported as possibly missing. That says nothing about this code.
+disable_error_code = ["union-attr"]

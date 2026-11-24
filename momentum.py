@@ -96,6 +96,13 @@ def target(price: float, vwap: float, upper: float, lower: float) -> int:
     return 0
 
 
+def stop_price(entry: float, qty: float) -> float | None:
+    """The hard stop for a position entered at `entry`: MOMENTUM_STOP_PCT below a long (qty > 0), above a short.
+    None if the stop is off."""
+    pct = config.MOMENTUM_STOP_PCT
+    return round(entry * (1 - pct if qty > 0 else 1 + pct), 2) if pct else None
+
+
 def shares(equity: float, open_: float) -> int:
     """Whole shares for the day: MOMENTUM_SIZE x equity at yesterday's close / today's open."""
     return math.floor(config.MOMENTUM_SIZE * equity / open_) if open_ > 0 and equity > 0 else 0
