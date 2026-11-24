@@ -57,6 +57,12 @@ def fills(since: str = ""):
                             (since,)).fetchall()
 
 
+def fills_timed():
+    """Every fill with its time: (ts, symbol, side, qty, price, order_id), oldest first. For metrics.daily_pnl()."""
+    with closing(_connect()) as conn:
+        return conn.execute("SELECT ts, symbol, side, qty, price, order_id FROM fills ORDER BY ts").fetchall()
+
+
 def filled_by_order(since: str) -> dict:
     """{order_id: (quantity, quantity x price)} of the fills logged since `since`."""
     with closing(_connect()) as conn:
@@ -72,6 +78,15 @@ def priced_orders(since: str = ""):
             "SELECT order_id, side, limit_price, note FROM orders WHERE ts >= ? AND order_id IS NOT NULL "
             "AND limit_price IS NOT NULL AND (note LIKE '%momentum%' OR note LIKE 'swing:%') ORDER BY ts",
             (since,)).fetchall()
+
+
+def momentum_decisions(symbol: str):
+    """Every logged day-trading decision: (ts, "TARGET <shares>", detail), oldest first. For
+    metrics.live_momentum_targets()."""
+    with closing(_connect()) as conn:
+        return conn.execute(
+            "SELECT ts, action, detail FROM decisions WHERE symbol = ? AND action LIKE 'TARGET %' "
+            "AND detail LIKE 'momentum %' ORDER BY ts", (symbol,)).fetchall()
 
 
 def count_since(table: str, since: str, column: str, like: str) -> int:

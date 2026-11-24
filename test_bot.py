@@ -268,6 +268,43 @@ class Flatten(BotTestCase):
         self.assertEqual((row["side"], row["limit_price"]), ("close", None))
 
 
+class StopDuringSession(BotTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.get_orders.return_value = []
+        self.qqq = NS(symbol="QQQ", qty="-15", asset_class=AssetClass.US_EQUITY)   # the day trade
+        self.spy = NS(symbol="SPY", qty="9", asset_class=AssetClass.US_EQUITY)     # swing's: held overnight on purpose
+
+    def stop(self, is_open, flatten=None):
+        self.client.get_clock.return_value = NS(is_open=is_open)
+        with mock.patch.object(bot, "flatten", side_effect=flatten) as flat:
+            bot.close_day_trades_at_stop()
+            bot.warn_left_open()
+        return flat
+
+    def test_a_stop_in_the_session_closes_the_day_trade_and_keeps_swing(self):   # 2026-11-20: held over a weekend
+        self.client.get_all_positions.side_effect = [[self.qqq, self.spy]] * 2 + [[self.spy]] * 2
+        self.stop(is_open=True).assert_called_once_with("QQQ")
+        self.assertEqual(self.notes, ["[EXIT] Stopping during the session: closed QQQ."])   # nothing left to warn of
+
+    def test_after_hours_nothing_is_sent_and_what_is_left_is_reported(self):
+        self.client.get_all_positions.return_value = [self.qqq, self.spy]
+        self.stop(is_open=False).assert_not_called()
+        self.assertIn("Stopped with day-trading positions still open: -15 QQQ.", self.notes[-1])
+
+    def test_swing_alone_is_left_and_nothing_is_said(self):
+        self.client.get_all_positions.return_value = [self.spy]
+        self.stop(is_open=True).assert_not_called()
+        self.assertEqual(self.notes, [])
+
+    def test_a_failed_close_is_alerted_and_does_not_hold_up_the_stop(self):
+        self.client.get_all_positions.return_value = [self.qqq]
+        self.stop(is_open=True, flatten=RuntimeError("Alpaca 500"))   # no exception out of the stop path
+        self.assertIn("Could not close the day-trading positions at stop (RuntimeError: close failed for QQQ)",
+                      self.notes[-2])
+        self.assertIn("Stopped with day-trading positions still open: -15 QQQ.", self.notes[-1])
+
+
 class SymbolErrors(BotTestCase):
     def test_same_error_alerts_once_until_cleared(self):
         bot.state["symbol_errors"] = {}
@@ -699,6 +736,13 @@ class MainLoop(BotTestCase):
             self.run_main([None])
             self.assertEqual(seen, [False])
             self.assertFalse(bot.config.STOP_FILE.exists())
+
+    def test_stopping_closes_the_day_trades_before_it_reports_what_is_left(self):
+        calls = []
+        with mock.patch.object(bot, "close_day_trades_at_stop", side_effect=lambda: calls.append("close")), \
+                mock.patch.object(bot, "warn_left_open", side_effect=lambda: calls.append("warn")):
+            self.run_main([None])
+        self.assertEqual(calls, ["close", "warn"])
 
     def test_a_timeout_in_the_loop_is_alerted_once_and_retried_every_minute(self):
         timeout = bot.requests.exceptions.ReadTimeout("read timed out")

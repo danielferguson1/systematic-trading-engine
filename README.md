@@ -97,7 +97,8 @@ Or let the dashboard write `.env` for you (next section). Risk overrides (`KILL_
 What it does and doesn't do:
 - **Start Bot** runs `bot.py` in the background with no window (off while it runs, without keys, or halted).
   **Stop Bot** writes a `STOP` file: the bot finishes its current pass, exits and frees `bot.lock` (the `q` key does
-  the same in a console). **EMERGENCY HALT** (tick the box first) writes `HALT`: the running bot cancels every
+  the same in a console). A stop during regular hours closes the day-trading position first (swing is kept); after a
+  restart the next check re-enters if the signal still holds. **EMERGENCY HALT** (tick the box first) writes `HALT`: the running bot cancels every
   order, closes every position and trades nothing until you delete `HALT`. If the bot is not running, a halt
   closes nothing; the page says so.
 - Shows the account (equity, today's P&L, buying power, exposure against `MAX_GROSS_EXPOSURE`), the equity curve,
@@ -123,7 +124,10 @@ What it does and doesn't do:
    works live: **slippage**, how much worse orders filled than the price they were decided at. The backtest assumes
    about 0.1 bps a side; its +10%/yr becomes +7.5% at 1 bps, +3% at 2 bps and nothing at about 2.7 bps. The daily
    summary shows the average of the last 20 day-trading orders and warns above `MAX_SLIPPAGE_BPS` (1.5). Close-outs
-   are measured against the last price before they were sent, stop-outs against the stop price.
+   are measured against the last price before they were sent, stop-outs against the stop price. Two more lines
+   follow: how many of the bot's day-trading decisions equal the backtest's replay of the same days (the gate to real
+   money asks 95%), and the day-trading edge so far (mean P&L a session and its t; review below -2 over 252
+   sessions).
    **Day trading stands down by itself** once its orders clearly fill more than `SLIPPAGE_STOP_BPS` (2.7) worse
    than decided: over the latest 40 to 100 orders, the average is above 2.7 by more than two standard errors (one
    order's figure is mostly noise). It then closes its position at the next check, opens nothing, and tells you
@@ -168,7 +172,8 @@ shrunk to fit.
 4. **Size**: yesterday's equity / today's open, in whole shares (short sales can't be fractional), fixed for the
    day. `MOMENTUM_SIZE` scales it; the paper's 19.6%/yr headline used up to 4x borrowed money, which is not tested
    here at the bot's costs.
-5. **15:50**: the close-out closes it. If the bot was off then, the position left over is closed the next morning
+5. **15:50**: the close-out closes it, and so does stopping the bot during the session. If the bot died or the PC
+   slept through 15:50, the position left over is closed the next morning
    if the bot is running before 10:00; otherwise the first check trades it to that check's target.
 
 - **Hard stop at Alpaca.** Every day-trading position has one stop order on Alpaca's servers, `MOMENTUM_STOP_PCT` (3%) from its

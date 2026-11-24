@@ -312,6 +312,26 @@ def simulate_momentum(sessions: list[tuple], cost="alpaca", equity: float = STAR
     return res
 
 
+def momentum_signals(sessions: list[tuple]) -> dict[tuple, int]:
+    """The replay's target at every check: {(date, "HH:MM" New York): +1 long, -1 short, 0 flat}. Same noise area,
+    bands and prices as simulate_momentum(), without positions or the stop: what report.py compares the bot's own
+    decisions with."""
+    past: list = []
+    out, prev = {}, None
+    for day, o, prices, vwaps, n in sessions:
+        if prev is not None and len(past) >= config.MOMENTUM_LOOKBACK - 4:
+            sig = momentum.sigma(past)
+            for m in momentum.check_minutes(n):
+                if not np.isnan(sig[m - 1]):
+                    upper, lower = momentum.bands(o, prev, sig[m - 1])
+                    at = 570 + m   # shortcut: minutes since midnight for a 09:30 open, which every NYSE session has
+                    out[(day, f"{at // 60:02d}:{at % 60:02d}")] = momentum.target(prices[m - 1], vwaps[m - 1], upper,
+                                                                                    lower)
+        past = (past + [(o, prices)])[-config.MOMENTUM_LOOKBACK:]
+        prev = prices[n - 1]
+    return out
+
+
 def from_returns(r: pd.Series) -> pd.Series:
     """Equity curve starting at 1 the day before the first return."""
     return pd.concat([pd.Series([1.0], index=[r.index[0] - pd.Timedelta(days=1)]), (1 + r).cumprod()])
