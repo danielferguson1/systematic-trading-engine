@@ -106,6 +106,7 @@ MUTANTS = [
      '    if False:\n        raise RuntimeError(f"close failed for'),
     ("flatten: stop not restored after a failed close", B,
      "        restore_stop(symbol, stop_price, e, stop_side or OrderSide.SELL)\n", "        pass\n"),
+    ("flatten: slow cancel not waited out", B, "        orders_released(symbol, orders, 30)", "        pass"),
     # --- swing
     ("swing: bad history accepted", B, HISTORY, "if False:"),
     ("swing: gapped history accepted", B, HISTORY, "if len(recent) < need or recent.index[-1].date() != prev_session:"),

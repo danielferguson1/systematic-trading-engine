@@ -210,6 +210,27 @@ class Flatten(BotTestCase):
             bot.flatten("AAPL")
         self.assertIn("UNPROTECTED", self.notes[-1])
 
+    def test_a_slow_cancel_is_waited_out_before_the_close(self):   # 2026-11-23 open: the stop held the shares >5s
+        stop_leg, = next(self.client.get_orders.side_effect)
+        polls = iter([[stop_leg]] * 21 + [[]])   # before the cancel, still open for 10s, then released
+        seen = []
+
+        def orders(_req):
+            seen.append(next(polls))
+            return seen[-1]
+
+        def close(_symbol):   # what Alpaca does while the stop still reserves the shares
+            if seen[-1]:
+                raise RuntimeError('insufficient qty available for order {"held_for_orders":"7"}')
+            return NS(id="c-1")
+
+        self.client.get_orders.side_effect = orders
+        self.client.close_position.side_effect = close
+        bot.flatten("AAPL")
+        self.client.close_position.assert_called_once_with("AAPL")
+        self.client.submit_order.assert_not_called()   # no stop put back: the close went through
+        self.assertFalse(any("UNPROTECTED" in n for n in self.notes))
+
     def test_already_closed_is_not_an_alarm(self):
         not_found = APIError("position not found", http_error=NS(response=NS(status_code=404)))
         self.client.get_open_position.side_effect = not_found

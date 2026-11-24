@@ -1074,9 +1074,14 @@ def protective_stop(orders):
 def cancel_and_wait(symbol: str, orders, seconds: float = 5) -> bool:
     """Cancel `orders` and wait until Alpaca has released them: cancels are asynchronous, and until then the old
     orders still reserve the shares, so a replacement or a close can be rejected. True if all are gone."""
-    ids = {str(o.id) for o in orders}
     for o in orders:
         trading_client.cancel_order_by_id(o.id)
+    return orders_released(symbol, orders, seconds)
+
+
+def orders_released(symbol: str, orders, seconds: float) -> bool:
+    """Wait up to `seconds` until none of `orders` is open at Alpaca any more. True if all are gone."""
+    ids = {str(o.id) for o in orders}
     for _ in range(int(seconds / 0.5)):
         if not ids & {str(o.id) for o in open_orders(symbol)}:
             return True
@@ -1094,7 +1099,10 @@ def flatten(symbol: str):
         pos = trading_client.get_open_position(key(symbol))
         side = "sell" if float(pos.qty) > 0 else "buy"
         price = float(pos.current_price) if pos.current_price else None
-    cancel_and_wait(symbol, orders)  # if one lingers, close_position fails below and the stop is restored
+    # At the opening bell a cancel can take longer than 5s; until it lands the stop still holds the shares and Alpaca
+    # refuses the close ("held_for_orders"), and by then the price may be past the stop so it cannot go back either.
+    if not cancel_and_wait(symbol, orders):
+        orders_released(symbol, orders, 30)   # if one still lingers, close_position fails below and the stop is restored
     try:
         order = trading_client.close_position(key(symbol))
     except Exception as e:
