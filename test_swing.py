@@ -2,6 +2,7 @@
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace as NS
+from typing import Any
 from unittest import mock
 
 import pandas as pd
@@ -15,7 +16,7 @@ from alpaca.trading.enums import AssetClass, OrderSide, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest
 
 SYMS = ["SPY", "QQQ", "IWM", "DIA"]
-_pinned = []
+_pinned: list[Any] = []   # the started config patches; mock's patch type is private
 
 
 def setUpModule():
