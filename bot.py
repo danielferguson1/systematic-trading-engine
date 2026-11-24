@@ -1487,8 +1487,7 @@ def close_intraday() -> list:
     """Cancel pending stock entries and close every intraday STOCK position. Crypto and the swing ETFs are kept.
     Returns the symbols closed; raises if a close failed."""
     keep = swing_symbols()
-    positions = [p for p in trading_client.get_all_positions()
-                 if p.asset_class != AssetClass.CRYPTO and key(p.symbol) not in keep]
+    positions = day_positions()
     held = {key(p.symbol) for p in positions}
     for o in open_orders():
         if o.asset_class == AssetClass.CRYPTO or key(o.symbol) in keep:
@@ -1511,14 +1510,41 @@ def close_intraday() -> list:
     return closed
 
 
+def day_positions() -> list:
+    """Open day-trading positions: every stock position that is not swing's. Crypto is meant to be held."""
+    keep = swing_symbols()
+    return [p for p in trading_client.get_all_positions()
+            if key(p.symbol) not in keep and p.asset_class != AssetClass.CRYPTO]
+
+
+def close_day_trades_at_stop():
+    """A stop during regular hours closes the day-trading positions before the bot exits. The strategy and its
+    backtest are flat overnight, and the hard stop does not trade a gap at the next open: on 2026-11-20 a QQQ short
+    left open at a mid-session stop was closed after the weekend 2.6% of equity worse. A restart costs one round trip;
+    the next check re-enters if the signal still holds. Outside regular hours nothing is sent (a market order would
+    wait for the open anyway) and warn_left_open() says what is left. Never raises: it must not keep the bot from
+    stopping."""
+    try:
+        if not day_positions() or not trading_client.get_clock().is_open:
+            return
+        closed = close_intraday()
+        for _ in range(20):   # market orders: give them a few seconds so warn_left_open() sees the result
+            if not day_positions():
+                break
+            time.sleep(0.5)
+    except Exception as e:
+        notify(f"[!] Could not close the day-trading positions at stop ({type(e).__name__}: {e}).")
+        return
+    if closed:
+        notify(f"[EXIT] Stopping during the session: closed {', '.join(closed)}.")
+
+
 def warn_left_open():
     """At stop: alert any day-trading position the bot leaves behind (it was stopped before the close-out). Its only
     guard is the GTC hard stop, and Alpaca works stop orders in regular hours only, so a gap at the open fills past
     it. Swing and crypto are meant to be held. Never raises: it must not keep the bot from stopping."""
     try:
-        keep = swing_symbols()
-        left = [f"{float(p.qty):g} {p.symbol}" for p in trading_client.get_all_positions()
-                if key(p.symbol) not in keep and p.asset_class != AssetClass.CRYPTO]
+        left = [f"{float(p.qty):g} {p.symbol}" for p in day_positions()]
     except Exception as e:
         notify(f"[!] Could not check for open day-trading positions at stop ({type(e).__name__}: {e}). Check Alpaca.")
         return
@@ -1837,6 +1863,7 @@ def main():
                 break
 
     stream.stop()
+    close_day_trades_at_stop()
     warn_left_open()
     notify("=== Bot stopped ===")
     config.STOP_FILE.unlink(missing_ok=True)

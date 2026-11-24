@@ -10,7 +10,8 @@ import pandas as pd
 
 import config
 import momentum
-from backtest import simulate_momentum
+import metrics
+from backtest import momentum_signals, simulate_momentum
 from test_bot import BotTestCase, bot, make_ctx  # sets dummy keys before importing bot
 from alpaca.trading.enums import AssetClass, OrderSide, OrderStatus, TimeInForce
 from alpaca.common.exceptions import APIError
@@ -97,6 +98,43 @@ class Backtest(unittest.TestCase):
         with mock.patch.object(config, "MOMENTUM_STOP_PCT", 0):   # no stop: the checks never see the crash
             held = simulate_momentum(sessions, cost=0.0, equity=100_000).loc[pd.Timestamp("2026-11-02")]
         self.assertAlmostEqual(held.ret * 100_000, n * (px[379] - px[59]), places=6)
+
+
+    def test_the_replay_signals_are_the_decisions_the_simulation_trades_on(self):
+        flat = np.full(390, 100.2)
+        sessions = [(date(2026, 10, d), 100.0, flat, flat, 390) for d in range(19, 31) if date(2026, 10, d).weekday() < 5]
+        rise = 100.2 + 2.0 * np.arange(1, 391) / 390
+        sessions.append((date(2026, 11, 2), 100.2, rise, np.cumsum(rise) / np.arange(1, 391), 390))
+        today = {at: s for (day, at), s in momentum_signals(sessions).items() if day == date(2026, 11, 2)}
+        self.assertEqual(len(today), 12)                               # 10:00, 10:30, ... 15:30
+        self.assertEqual((today["10:00"], today["10:30"], today["15:30"]), (0, 1, 1))   # as in test_trend_day
+
+    def test_live_decisions_are_read_per_check_and_compared_with_the_replay(self):
+        rows = [("2026-11-09T15:03:12+00:00", "TARGET +15", "momentum 10:03 upper=665.46"),   # late in its window
+                ("2026-11-09T15:30:12+00:00", "TARGET -15", "momentum 10:30 upper=666.90"),
+                ("2026-11-09T15:31:40+00:00", "TARGET +0", "momentum 10:31 upper=666.90"),    # retried: the last counts
+                ("2026-11-10T15:00:11+00:00", "TARGET +0", "momentum 10:00 upper=667.10")]    # not replayed yet
+        live = metrics.live_momentum_targets(rows)
+        day = date(2026, 11, 9)
+        self.assertEqual(live, {(day, "10:00"): 1, (day, "10:30"): 0, (date(2026, 11, 10), "10:00"): 0})
+        replay = {(day, "10:00"): 1, (day, "10:30"): -1, (day, "11:00"): 0}
+        self.assertEqual(metrics.decision_match(live, replay), (1, 2, [((day, "10:30"), 0, -1)]))
+
+
+    def test_day_trading_pnl_is_counted_per_session_with_flat_days_as_zero(self):
+        fills = [("2026-11-09T15:00:00+00:00", "QQQ", "buy", 10, 100.0, "a"),
+                 ("2026-11-09T20:50:00+00:00", "QQQ", "sell", 10, 101.0, "b"),
+                 ("2026-11-09T20:45:00+00:00", "SPY", "buy", 3, 700.0, "s"),     # swing: not day trading
+                 ("2026-11-10T15:30:00+00:00", "QQQ", "sell", 5, 100.0, "c"),    # a short held overnight ...
+                 ("2026-11-11T14:31:00+00:00", "QQQ", "buy", 2, 98.0, "d"),      # ... closed in two fills next day
+                 ("2026-11-11T14:32:00+00:00", "QQQ", "buy", 3, 98.0, "d")]
+        days = [date(2026, 11, d) for d in (12, 9, 10, 11)]
+        self.assertEqual(metrics.daily_pnl(fills, "QQQ", days), [10.0, 0.0, 10.0, 0.0])
+        # 11-11 had no decision (the kill switch skips them): its close still counts
+        self.assertEqual(metrics.daily_pnl(fills, "QQQ", days[:3]), [10.0, 0.0, 10.0, 0.0])
+        self.assertAlmostEqual(metrics.edge_t([1.0, 2.0, 3.0]), 2 / (1 / 3 ** 0.5))
+        self.assertIsNone(metrics.edge_t([5.0]))
+        self.assertIsNone(metrics.edge_t([0.0, 0.0]))
 
 
 TODAY = date(2026, 11, 6)
