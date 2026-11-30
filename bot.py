@@ -1640,8 +1640,7 @@ def seconds_until_next_bar() -> float:
 def check_config():
     if os.getenv("ALPACA_PAPER", "true").strip().lower() not in ("true", "1", "yes"):
         raise SystemExit("ALPACA_PAPER is not true in .env, but this code only trades the paper account (paper=True is "
-                         "fixed in bot.py). Going live is a deliberate code change, not a setting: see the go-live "
-                         "conditions in INVESTOR_AUDIT.md.")
+                         "fixed in bot.py). Going live is a deliberate code change, not a setting.")
     base_url = os.getenv("ALPACA_BASE_URL", "").strip().rstrip("/")
     if base_url and base_url != "https://paper-api.alpaca.markets":
         raise SystemExit(f"ALPACA_BASE_URL in .env is {base_url}, but this code only trades the paper account "

@@ -92,6 +92,9 @@ above its SMA200, sold at the first close above SMA5. Target changes under 5% of
 
 ## Research and backtest results
 
+The research scripts and the dated log behind every number here are in [`research/`](research/README.md) (data
+not included; the fetch scripts download it).
+
 **Method**
 - Momentum is tested on about 1M one-minute consolidated-tape (SIP) bars, 2016 to 2026. The backtest reproduces
   the paper's published yearly returns with the paper's sizing (2023: +37.5% vs +37.2% published).

@@ -56,7 +56,6 @@ The two parts complement each other: day trading is flat overnight and goes shor
 | `test_*.py` | Unit tests; offline, partly on real AAPL bars in `fixtures/` |
 | `pyproject.toml`, `.github/` | Lint (`ruff check .`) and type (`mypy`) settings; the same checks plus the tests in CI. `pip install -r requirements-dev.txt` installs both |
 | `mutation_check.py` | Proof that the safety checks are tested: switches each kill switch, cap and stop rule off in a temporary copy and confirms a test fails (about 4 minutes) |
-| `INVESTOR_AUDIT.md` | Due-diligence audit of 2026-11-15: what was wrong, what was fixed, and the conditions for real money. Kept locally, not in the repository (git-ignored since 2026-11-16) |
 
 ## Setup
 
@@ -109,7 +108,7 @@ What it does and doesn't do:
   shows. The server listens on this PC only, with Streamlit's usage statistics off (`.streamlit/config.toml`). A red
   banner appears if git ever tracks `.env`.
 - **Live Trading** in the form writes the live URL, under a red warning, but `bot.py` stays paper-only and refuses to
-  start with it. Going live is a code change (see the go-live conditions in `INVESTOR_AUDIT.md`).
+  start with it. Going live is a code change.
 - The dashboard server keeps running in the background after you close the browser tab. To stop it, end the
   `python.exe` running streamlit in Task Manager, or sign out.
 
