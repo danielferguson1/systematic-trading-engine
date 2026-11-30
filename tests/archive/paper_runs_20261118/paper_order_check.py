@@ -1,9 +1,8 @@
-"""Order-path check against the Alpaca PAPER API (INVESTOR_AUDIT.md, "Next Self-Generated Prompt").
+"""Order-path check against the Alpaca PAPER API.
 
 Run by hand from the repo folder, market open, bot stopped:
     python tests/archive/paper_runs_20261118/paper_order_check.py
-Passed all 12 steps on 2026-11-18 (bot_log_excerpt.log beside it, git-ignored; results in INVESTOR_AUDIT.md,
-iteration 13). It places real paper orders, through the bot's own functions:
+Passed all 12 steps on 2026-11-18. It places real paper orders, through the bot's own functions:
 1. buys 1 share of QQQ through submit_entry;
 2. places its hard stop, buys a second share, and checks the stop is replaced for 2;
 3. re-sends the first order's client_order_id: records Alpaca's refusal, then checks send_order answers it with the

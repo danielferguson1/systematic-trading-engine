@@ -7,3 +7,13 @@ __pycache__/
 bot.lock
 INVESTOR_AUDIT.md
 graphify-out/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.venv/
+# research data, downloaded by research/fetch_*.py (~1 GB)
+*.pkl
+research/sip/
+research/daily/
+research/intraday/
+research/btc/

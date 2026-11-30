@@ -2,7 +2,8 @@
 
 [tool.ruff]
 line-length = 120
-exclude = ["graphify-out"]
+# research/: one-off scripts kept exactly as run for the published results; not part of the bot
+exclude = ["graphify-out", "research"]
 
 [tool.ruff.lint]
 # F: real errors (undefined names, unused imports). E9: syntax. B: likely bugs. S110/S113: swallowed exceptions,
