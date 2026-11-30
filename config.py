@@ -121,7 +121,7 @@ SCAN_EXCLUDE_NAME = r"\b[23]x\b|ultra|leveraged|inverse|\bshort\b|\bbull\b|\bbea
 # (Zarattini, Aziz & Barbon 2024, "Beat the Market"), "orb" = opening-range breakout on stocks in play (Zarattini,
 # Barbon & Aziz 2023), "sma_rsi" = the SMA/RSI rules on WATCHLIST + scanner, or "none". All leave the swing symbols
 # alone. Crypto keeps its own rules (TRADE_CRYPTO).
-# ORB and SMA/RSI showed no edge after costs (C:\Users\06dan\qwen-bot-research). ORB at the settings below came out
+# ORB and SMA/RSI showed no edge after costs (README, "Research"). ORB at the settings below came out
 # between -$7,100 and +$8,200 in the test year on a $10k account, depending on fills 1-minute bars can't settle.
 STRATEGY = "momentum"
 
